@@ -19,7 +19,7 @@ import (
 )
 
 // Exercise the public network entry points with durable fast-path writes and
-// exclusive compound commands, then reopen the same data through cold reads.
+// exclusive compound commands, then reopen the same data through WAL replay.
 func TestPersistentConcurrentCommandsAndRestart(t *testing.T) {
 	for _, networkType := range []string{"std", "gnet"} {
 		t.Run(networkType, func(t *testing.T) {
@@ -29,11 +29,10 @@ func TestPersistentConcurrentCommandsAndRestart(t *testing.T) {
 			cfg.DataDir = t.TempDir()
 			cfg.PersistenceEnabled = true
 			cfg.PersistenceDurability = "sync"
-			cfg.ColdStartStrategy = "lazy_load"
+			cfg.ColdStartStrategy = "load_all"
 			cfg.MaxMemoryPolicy = "noeviction"
 			cfg.MaxMemory = 16 << 20
 			cfg.EngineSegmentSize = 4096
-			cfg.EngineCheckpointAfterOps = 16
 
 			address, stop := startPersistentTestServer(t, cfg)
 			request := newPersistentTestClient(t, address)
@@ -159,7 +158,7 @@ func TestPersistentAcknowledgementsSurviveProcessTermination(t *testing.T) {
 			cfg.PersistenceEnabled = true
 			cfg.PersistenceDurability = "sync"
 			cfg.MaxMemoryPolicy = "noeviction"
-			cfg.ColdStartStrategy = "lazy_load"
+			cfg.ColdStartStrategy = "load_all"
 			reserved, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)

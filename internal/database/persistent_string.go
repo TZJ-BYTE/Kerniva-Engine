@@ -22,8 +22,8 @@ func (db *Database) setPersistentString(key, value []byte, row *writetrace.Reque
 	sh.lock.RUnlock()
 	var oldSize int64
 	if previous == nil {
-		// Go-log keeps all live keys resident, so a cache miss is safe to insert.
-		if db.goLog == nil || db.config.GoLogGroupMax <= 1 {
+		// Go-log keeps all live keys resident, so an absent key is safe to insert.
+		if db.config.GoLogGroupMax <= 1 {
 			return false, nil
 		}
 	} else {
@@ -38,11 +38,11 @@ func (db *Database) setPersistentString(key, value []byte, row *writetrace.Reque
 		oldSize = int64(len(key)) + previous.ApproximateSize()
 	}
 
-	cacheSize := int64(len(key)) + int64(len(value)) + 24
+	residentSize := int64(len(key)) + int64(len(value)) + 24
 	// V3 strings contain a 22-byte header. Serialize starts with capacity 128
 	// and may grow its buffer. Reserve a conservative bound before allocating.
 	encodedBudget := max(int64(128), 2*(int64(len(value))+22))
-	reservation := cacheSize + encodedBudget
+	reservation := residentSize + encodedBudget
 	for {
 		used := atomic.LoadInt64(&db.usedMemory)
 		if reservation > db.maxMemory-used {
@@ -72,7 +72,7 @@ func (db *Database) setPersistentString(key, value []byte, row *writetrace.Reque
 	}
 	encoded, err := next.Serialize()
 	if err != nil {
-		db.recordLSMError(err)
+		db.recordPersistenceError(err)
 		return true, err
 	}
 	if db.pendingStringWrites[index] == nil {
@@ -85,11 +85,11 @@ func (db *Database) setPersistentString(key, value []byte, row *writetrace.Reque
 	err = db.writeBatchTraced([]rustengine.WriteOp{{Key: stringToBytesRO(stableKey), Value: encoded}}, row)
 	lock.Lock()
 	if err != nil {
-		db.recordLSMError(err)
+		db.recordPersistenceError(err)
 		return true, err
 	}
 
-	// Same-key waiters remain asleep until cache, WATCH and budget publication
+	// Same-key waiters remain asleep until the value, WATCH version and budget are published
 	// complete. The pending value was private throughout the durable write.
 	sh.lock.Lock()
 	if sh.data == nil {
@@ -97,7 +97,7 @@ func (db *Database) setPersistentString(key, value []byte, row *writetrace.Reque
 	}
 	sh.data[stableKey] = next
 	sh.lock.Unlock()
-	memoryDelta += cacheSize - oldSize
+	memoryDelta += residentSize - oldSize
 	db.BumpKeyVersions(stableKey)
 	return true, nil
 }

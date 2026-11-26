@@ -5,7 +5,6 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/TZJ-BYTE/Kerniva/config"
 	"github.com/TZJ-BYTE/Kerniva/internal/command"
 	"github.com/TZJ-BYTE/Kerniva/internal/database"
 	"github.com/TZJ-BYTE/Kerniva/internal/protocol"
@@ -17,9 +16,7 @@ func TestScanStaticKeyspaceAcrossPages(t *testing.T) {
 			cfg := database.DefaultDatabaseConfig()
 			if backend == "go-log" {
 				cfg.Type = database.Persistent
-				cfg.StorageBackend = config.StorageGoLog
 				cfg.DataDir = t.TempDir()
-				cfg.ColdStartStrategy = "load_all"
 				cfg.MaxMemoryPolicy = "noeviction"
 			}
 			db, err := database.NewDatabaseWithConfig(0, cfg)

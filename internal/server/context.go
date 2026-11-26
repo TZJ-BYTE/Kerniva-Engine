@@ -28,7 +28,6 @@ type ConnectionContext struct {
 	DB *database.Database
 
 	memoryDBIndex int
-	memoryReadBuf []byte
 
 	// 认证状态（未来支持）
 	Authenticated bool

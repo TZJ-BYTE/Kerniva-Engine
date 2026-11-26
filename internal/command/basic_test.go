@@ -13,6 +13,7 @@ func TestSetAndGet(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.DataDir = t.TempDir()
 	dbManager := database.NewDBManager(cfg)
+	t.Cleanup(func() { _ = dbManager.Close() })
 	db := dbManager.GetDefaultDB()
 
 	// 测试 SET
@@ -37,6 +38,7 @@ func TestDel(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.DataDir = t.TempDir()
 	dbManager := database.NewDBManager(cfg)
+	t.Cleanup(func() { _ = dbManager.Close() })
 	db := dbManager.GetDefaultDB()
 
 	// 先设置一个值
@@ -60,6 +62,7 @@ func TestExists(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.DataDir = t.TempDir()
 	dbManager := database.NewDBManager(cfg)
+	t.Cleanup(func() { _ = dbManager.Close() })
 	db := dbManager.GetDefaultDB()
 
 	// 先设置一个值
@@ -83,6 +86,7 @@ func TestLPushAndLPop(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.DataDir = t.TempDir()
 	dbManager := database.NewDBManager(cfg)
+	t.Cleanup(func() { _ = dbManager.Close() })
 	db := dbManager.GetDefaultDB()
 
 	// 测试 LPUSH
@@ -110,6 +114,7 @@ func TestRandomKeyTouchAndUnlink(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.DataDir = t.TempDir()
 	dbManager := database.NewDBManager(cfg)
+	t.Cleanup(func() { _ = dbManager.Close() })
 	db := dbManager.GetDefaultDB()
 
 	if err := db.Set("only", &datastruct.DataValue{
@@ -142,6 +147,7 @@ func TestDumpAndRestore(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.DataDir = t.TempDir()
 	dbManager := database.NewDBManager(cfg)
+	t.Cleanup(func() { _ = dbManager.Close() })
 	db := dbManager.GetDefaultDB()
 
 	setResp := (&command.SetCommand{}).Execute(db, [][]byte{[]byte("src"), []byte("value")})

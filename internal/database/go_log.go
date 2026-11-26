@@ -8,12 +8,12 @@ import (
 	"github.com/TZJ-BYTE/Kerniva/internal/golog"
 )
 
-func (db *Database) openGoLog(options *EngineOptions, restore func(key, value []byte) error) error {
-	if db.config.ColdStartStrategy != "load_all" || db.evictionPolicy != "noeviction" {
+func (db *Database) openGoLog(restore func(key, value []byte) error) error {
+	if db.evictionPolicy != "noeviction" {
 		return fmt.Errorf("go-log requires a fully resident database with noeviction")
 	}
 	log, err := golog.Open(db.config.DataDir, golog.Options{
-		SegmentBytes: options.SegmentSizeBytes,
+		SegmentBytes: db.config.GoLogSegmentBytes,
 		MaxAge:       db.config.GoLogSegmentAge,
 		GroupMax:     db.config.GoLogGroupMax,
 		Sync:         db.persistenceDurability() == "sync",

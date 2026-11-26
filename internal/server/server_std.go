@@ -55,7 +55,7 @@ func NewStdServer(cfg *config.Config) network.Server {
 	// 初始化命令注册表
 	command.InitDefaultCommands()
 	manager, initErr := database.NewDBManagerChecked(cfg)
-	if !manager.UsesRustMemory() {
+	if initErr == nil {
 		command.SetDBManager(manager)
 	}
 

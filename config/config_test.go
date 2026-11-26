@@ -3,6 +3,8 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -16,9 +18,7 @@ func TestConfigRejectsInvalidPersistenceAndLimits(t *testing.T) {
 		func(c *Config) { c.ColdStartStrategy = "lasy_load" },
 		func(c *Config) { c.EngineSegmentSize = 1024 },
 		func(c *Config) { c.MaxMemory = -1 },
-		func(c *Config) { c.RustMemoryGroupMax = 4 },
-		func(c *Config) { c.StorageBackend, c.RustMemoryGroupMax = StorageRustMemorySync, 9 },
-		func(c *Config) { c.GoLogGroupMax = 2 },
+		func(c *Config) { c.GoLogGroupMax = 33 },
 	} {
 		cfg := defaultConfigNoEnv()
 		modify(cfg)
@@ -82,9 +82,9 @@ func TestGoPersistenceSwitches(t *testing.T) {
 		master                                 bool
 		wantLog, wantSnapshot, wantMaintenance bool
 	}{
-		{name: "legacy", master: true, wantLog: true, wantMaintenance: true},
-		{name: "enable only WAL setting", log: &enabled, master: true, wantLog: true},
-		{name: "disable only WAL setting", log: &disabled, master: true},
+		{name: "default", master: true, wantLog: true, wantMaintenance: true},
+		{name: "enable only incremental log setting", log: &enabled, master: true, wantLog: true},
+		{name: "disable only incremental log setting", log: &disabled, master: true},
 		{name: "disable only snapshot setting", snapshot: &disabled, master: true, wantLog: true},
 		{name: "default log with snapshots", snapshot: &enabled, master: true, wantLog: true, wantSnapshot: true, wantMaintenance: true},
 		{name: "both", log: &enabled, snapshot: &enabled, master: true, wantLog: true, wantSnapshot: true, wantMaintenance: true},
@@ -106,13 +106,13 @@ func TestGoPersistenceSwitches(t *testing.T) {
 				t.Fatal(err)
 			}
 			if got := cfg.UsesGoLog(); got != tc.wantLog {
-				t.Fatalf("WAL enabled = %t, want %t", got, tc.wantLog)
+				t.Fatalf("incremental log enabled = %t, want %t", got, tc.wantLog)
 			}
 			if got := cfg.UsesGoSnapshot(); got != tc.wantSnapshot {
 				t.Fatalf("snapshot enabled = %t, want %t", got, tc.wantSnapshot)
 			}
 			if got := cfg.AllowsGoLogMaintenance(); got != tc.wantMaintenance {
-				t.Fatalf("WAL maintenance enabled = %t, want %t", got, tc.wantMaintenance)
+				t.Fatalf("incremental log maintenance enabled = %t, want %t", got, tc.wantMaintenance)
 			}
 		})
 	}
@@ -146,11 +146,123 @@ func TestGoPersistenceYAMLAndEnvironment(t *testing.T) {
 	}
 }
 
-func TestExplicitWALRequiresGoLogBackend(t *testing.T) {
+func TestExplicitLogRequiresGoLogBackend(t *testing.T) {
 	cfg := defaultConfigNoEnv()
 	enabled := true
+	cfg.StorageBackend = "legacy"
 	cfg.GoLogEnabled = &enabled
 	if err := cfg.Validate(); err == nil {
 		t.Fatal("expected explicit Go log on legacy backend to fail")
+	}
+}
+
+func TestShippedConfigurationsMatchDefaults(t *testing.T) {
+	want := DefaultConfig()
+	if want.StorageBackend != StorageGoLog || want.ColdStartStrategy != "load_all" || !want.UsesGoLog() {
+		t.Fatalf("unexpected default storage configuration: %+v", want)
+	}
+	for _, path := range []string{"../config.yaml", "../config.golog.yaml"} {
+		got, err := LoadFromFile(path)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s differs from built-in configuration: %+v, %v", path, got, err)
+		}
+	}
+}
+
+func TestFileInheritsStorageDefaults(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("port: 12345\nsnapshot_enabled: true\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadFromFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Port != 12345 || !cfg.UsesGoLog() || !cfg.UsesGoSnapshot() || cfg.ColdStartStrategy != "load_all" {
+		t.Fatalf("unexpected inherited configuration: %+v", cfg)
+	}
+}
+
+func TestRetiredStorageConfigurations(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, backend := range []string{"legacy", "rust-memory", "rust-memory-sync"} {
+		t.Run(backend, func(t *testing.T) {
+			t.Setenv("KERNIVA_STORAGE_BACKEND", backend)
+			if err := DefaultConfig().Validate(); err == nil || !strings.Contains(err.Error(), backend) {
+				t.Fatalf("retired environment selector returned %v", err)
+			}
+			t.Setenv("KERNIVA_STORAGE_BACKEND", StorageGoLog)
+			if err := os.WriteFile(path, []byte("storage_backend: "+backend+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadFromFile(path); err == nil || !strings.Contains(err.Error(), backend) {
+				t.Fatalf("retired file selector returned %v", err)
+			}
+		})
+	}
+	for _, field := range []string{"persistence_type", "engine_checkpoint_after_ops", "rust_memory_group_max", "rust_memory_shards", "rust_memory_read_during_sync", "aof_enabled", "aof_path", "rdb_path"} {
+		t.Run(field, func(t *testing.T) {
+			if err := os.WriteFile(path, []byte(field+": 1\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadFromFile(path); err == nil || !strings.Contains(err.Error(), field) {
+				t.Fatalf("retired YAML field returned %v", err)
+			}
+			name := "KERNIVA_" + strings.ToUpper(field)
+			t.Setenv(name, "1")
+			if err := DefaultConfig().Validate(); err == nil || !strings.Contains(err.Error(), name) {
+				t.Fatalf("retired environment variable returned %v", err)
+			}
+		})
+	}
+}
+
+func TestImplicitGroupFollowsDurability(t *testing.T) {
+	for _, tc := range []struct {
+		name, file, durabilityEnv, groupEnv string
+		want                                int
+		reject                              bool
+	}{
+		{name: "file none", file: "persistence_durability: none", want: 0},
+		{name: "env none", file: "port: 16379", durabilityEnv: "none", want: 0},
+		{name: "environment selects sync", file: "persistence_durability: none", durabilityEnv: "sync", want: 8},
+		{name: "explicit zero", file: "go_log_group_max: 0", want: 0},
+		{name: "explicit one", file: "go_log_group_max: 1", durabilityEnv: "none", want: 1},
+		{name: "explicit file conflict", file: "go_log_group_max: 8", durabilityEnv: "none", reject: true},
+		{name: "explicit env conflict", file: "persistence_durability: none", groupEnv: "8", reject: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(path, []byte(tc.file+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("KERNIVA_PERSISTENCE_DURABILITY", tc.durabilityEnv)
+			t.Setenv("KERNIVA_GO_LOG_GROUP_MAX", tc.groupEnv)
+			cfg, err := LoadFromFile(path)
+			if tc.reject {
+				if err == nil || !strings.Contains(err.Error(), "go_log_group_max") {
+					t.Fatalf("expected group conflict, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.GoLogGroupMax != tc.want {
+				t.Fatalf("group limit = %d, want %d", cfg.GoLogGroupMax, tc.want)
+			}
+		})
+	}
+	t.Setenv("KERNIVA_PERSISTENCE_DURABILITY", "none")
+	t.Setenv("KERNIVA_GO_LOG_GROUP_MAX", "")
+	for _, cfgPath := range []string{"../config.yaml", "../config.golog.yaml"} {
+		cfg, err := LoadFromFile(cfgPath)
+		if err != nil || cfg.GoLogGroupMax != 0 {
+			t.Fatalf("environment override for %s: %+v, %v", cfgPath, cfg, err)
+		}
+	}
+	cfg := DefaultConfig()
+	if err := cfg.Validate(); err != nil || cfg.GoLogGroupMax != 0 {
+		t.Fatalf("built-in environment override: %+v, %v", cfg, err)
 	}
 }

@@ -2,11 +2,11 @@ package database
 
 import "testing"
 
-func coldStreamDatabase(t *testing.T) (*Database, *DatabaseConfig) {
+func persistentStreamDatabase(t *testing.T) (*Database, *DatabaseConfig) {
 	t.Helper()
 	cfg := &DatabaseConfig{
-		Type: Persistent, DataDir: t.TempDir(), ColdStartStrategy: "lazy_load",
-		Durability: "sync", WriteMode: "strong",
+		Type: Persistent, DataDir: t.TempDir(),
+		Durability: "sync",
 	}
 	db, err := NewDatabaseWithConfig(0, cfg)
 	if err != nil {
@@ -132,7 +132,7 @@ func TestColdStreamCommandsPreserveStateAcrossRestart(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			db, cfg := coldStreamDatabase(t)
+			db, cfg := persistentStreamDatabase(t)
 			test.run(t, db)
 			if err := db.Close(); err != nil {
 				t.Fatal(err)

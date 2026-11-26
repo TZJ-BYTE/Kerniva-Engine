@@ -10,16 +10,13 @@ import (
 	"time"
 
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
-	"github.com/TZJ-BYTE/Kerniva/pkg/logger"
 )
 
 func (db *Database) zAddLocked(key string, entries []datastruct.ZSetMember) (int64, error) {
 	if len(entries) == 0 {
 		return 0, nil
 	}
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return 0, err
-	}
+	db.getLiveValue(key)
 	if !db.evictIfNeeded() {
 		return 0, fmt.Errorf("OOM command not allowed when used memory (%d) > 'maxmemory' (%d)", db.usedMemory, db.maxMemory)
 	}
@@ -29,7 +26,7 @@ func (db *Database) zAddLocked(key string, entries []datastruct.ZSetMember) (int
 
 	var memDelta int64
 	var stableKey string
-	var lsmBytes []byte
+	var encodedValue []byte
 	var added int64
 	var serErr error
 
@@ -80,7 +77,7 @@ func (db *Database) zAddLocked(key string, entries []datastruct.ZSetMember) (int
 	if db.hasPersistence() {
 		b, err := dv.Serialize()
 		if err == nil {
-			lsmBytes = b
+			encodedValue = b
 		} else {
 			serErr = err
 		}
@@ -88,18 +85,14 @@ func (db *Database) zAddLocked(key string, entries []datastruct.ZSetMember) (int
 	sh.lock.Unlock()
 
 	if serErr != nil {
-		db.recordLSMError(serErr)
-		if db.persistenceWriteMode() == "weak" {
-			logger.Error("Failed to serialize value for key %s: %v", stableKey, serErr)
-		} else {
-			return 0, serErr
-		}
+		db.recordPersistenceError(serErr)
+		return 0, serErr
 	}
 	if memDelta != 0 {
 		db.updateMemoryUsage(memDelta)
 	}
-	if lsmBytes != nil {
-		if err := db.persistencePut(stableKey, lsmBytes); err != nil {
+	if encodedValue != nil {
+		if err := db.persistencePut(stableKey, encodedValue); err != nil {
 			return 0, err
 		}
 	}
@@ -111,16 +104,14 @@ func (db *Database) zRemLocked(key string, members []string) (int64, error) {
 	if len(members) == 0 {
 		return 0, nil
 	}
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return 0, err
-	}
+	db.getLiveValue(key)
 
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
 	var memDelta int64
 	var removed int64
-	var lsmBytes []byte
+	var encodedValue []byte
 	var deleteKey bool
 	var serErr error
 
@@ -154,7 +145,7 @@ func (db *Database) zRemLocked(key string, members []string) (int64, error) {
 		if db.hasPersistence() {
 			b, err := dv.Serialize()
 			if err == nil {
-				lsmBytes = b
+				encodedValue = b
 			} else {
 				serErr = err
 			}
@@ -163,12 +154,8 @@ func (db *Database) zRemLocked(key string, members []string) (int64, error) {
 	sh.lock.Unlock()
 
 	if serErr != nil {
-		db.recordLSMError(serErr)
-		if db.persistenceWriteMode() == "weak" {
-			logger.Error("Failed to serialize value for key %s: %v", key, serErr)
-		} else {
-			return 0, serErr
-		}
+		db.recordPersistenceError(serErr)
+		return 0, serErr
 	}
 	if memDelta != 0 {
 		db.updateMemoryUsage(memDelta)
@@ -177,8 +164,8 @@ func (db *Database) zRemLocked(key string, members []string) (int64, error) {
 		if err := db.persistenceDelete(key); err != nil {
 			return 0, err
 		}
-	} else if lsmBytes != nil {
-		if err := db.persistencePut(key, lsmBytes); err != nil {
+	} else if encodedValue != nil {
+		if err := db.persistencePut(key, encodedValue); err != nil {
 			return 0, err
 		}
 	}
@@ -189,9 +176,7 @@ func (db *Database) zRemLocked(key string, members []string) (int64, error) {
 }
 
 func (db *Database) zCardLocked(key string) (int64, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return 0, err
-	}
+	db.getLiveValue(key)
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
@@ -212,9 +197,7 @@ func (db *Database) zCardLocked(key string) (int64, error) {
 }
 
 func (db *Database) zScoreLocked(key, member string) (float64, bool, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return 0, false, err
-	}
+	db.getLiveValue(key)
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
@@ -235,9 +218,7 @@ func (db *Database) zScoreLocked(key, member string) (float64, bool, error) {
 }
 
 func (db *Database) zMScoreLocked(key string, members []string) ([]*float64, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return nil, err
-	}
+	db.getLiveValue(key)
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
@@ -264,9 +245,7 @@ func (db *Database) zMScoreLocked(key string, members []string) ([]*float64, err
 }
 
 func (db *Database) zIncrByLocked(key, member string, delta float64) (float64, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return 0, err
-	}
+	db.getLiveValue(key)
 	if !db.evictIfNeeded() {
 		return 0, fmt.Errorf("OOM command not allowed when used memory (%d) > 'maxmemory' (%d)", db.usedMemory, db.maxMemory)
 	}
@@ -276,7 +255,7 @@ func (db *Database) zIncrByLocked(key, member string, delta float64) (float64, e
 
 	var memDelta int64
 	var stableKey string
-	var lsmBytes []byte
+	var encodedValue []byte
 	var out float64
 	var serErr error
 
@@ -321,7 +300,7 @@ func (db *Database) zIncrByLocked(key, member string, delta float64) (float64, e
 	if db.hasPersistence() {
 		b, err := dv.Serialize()
 		if err == nil {
-			lsmBytes = b
+			encodedValue = b
 		} else {
 			serErr = err
 		}
@@ -329,18 +308,14 @@ func (db *Database) zIncrByLocked(key, member string, delta float64) (float64, e
 	sh.lock.Unlock()
 
 	if serErr != nil {
-		db.recordLSMError(serErr)
-		if db.persistenceWriteMode() == "weak" {
-			logger.Error("Failed to serialize value for key %s: %v", stableKey, serErr)
-		} else {
-			return 0, serErr
-		}
+		db.recordPersistenceError(serErr)
+		return 0, serErr
 	}
 	if memDelta != 0 {
 		db.updateMemoryUsage(memDelta)
 	}
-	if lsmBytes != nil {
-		if err := db.persistencePut(stableKey, lsmBytes); err != nil {
+	if encodedValue != nil {
+		if err := db.persistencePut(stableKey, encodedValue); err != nil {
 			return 0, err
 		}
 	}
@@ -349,9 +324,7 @@ func (db *Database) zIncrByLocked(key, member string, delta float64) (float64, e
 }
 
 func (db *Database) zRangeLocked(key string, start, stop int, reverse bool, withScores bool) ([]string, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return nil, err
-	}
+	db.getLiveValue(key)
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
@@ -395,9 +368,7 @@ func (db *Database) zRangeLocked(key string, start, stop int, reverse bool, with
 }
 
 func (db *Database) zCountLocked(key string, min, max float64) (int64, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return 0, err
-	}
+	db.getLiveValue(key)
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
@@ -418,9 +389,7 @@ func (db *Database) zCountLocked(key string, min, max float64) (int64, error) {
 }
 
 func (db *Database) zRankLocked(key, member string, reverse bool) (int64, bool, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return 0, false, err
-	}
+	db.getLiveValue(key)
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
@@ -458,9 +427,7 @@ func (db *Database) zRankLocked(key, member string, reverse bool) (int64, bool, 
 }
 
 func (db *Database) zRangeByScoreLocked(key string, min, max float64, withScores bool, reverse bool) ([]string, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return nil, err
-	}
+	db.getLiveValue(key)
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
@@ -519,9 +486,7 @@ func (db *Database) zDiffStoreLocked(destination string, keys []string) (int64, 
 }
 
 func (db *Database) zRandMemberLocked(key string) (string, float64, bool, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return "", 0, false, err
-	}
+	db.getLiveValue(key)
 
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
@@ -547,9 +512,7 @@ func (db *Database) zRandMemberLocked(key string) (string, float64, bool, error)
 }
 
 func (db *Database) zRandMembersLocked(key string, count int, withScores bool) ([]string, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return nil, err
-	}
+	db.getLiveValue(key)
 
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
@@ -603,15 +566,13 @@ func (db *Database) zRandMembersLocked(key string, count int, withScores bool) (
 }
 
 func (db *Database) zRemRangeByRankLocked(key string, start, stop int) (int64, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return 0, err
-	}
+	db.getLiveValue(key)
 
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
 	var memDelta int64
-	var lsmBytes []byte
+	var encodedValue []byte
 	var deleteKey bool
 	var serErr error
 	var removed int64
@@ -650,7 +611,7 @@ func (db *Database) zRemRangeByRankLocked(key string, start, stop int) (int64, e
 		if db.hasPersistence() {
 			b, err := dv.Serialize()
 			if err == nil {
-				lsmBytes = b
+				encodedValue = b
 			} else {
 				serErr = err
 			}
@@ -659,12 +620,8 @@ func (db *Database) zRemRangeByRankLocked(key string, start, stop int) (int64, e
 	sh.lock.Unlock()
 
 	if serErr != nil {
-		db.recordLSMError(serErr)
-		if db.persistenceWriteMode() == "weak" {
-			logger.Error("Failed to serialize value for key %s: %v", key, serErr)
-		} else {
-			return 0, serErr
-		}
+		db.recordPersistenceError(serErr)
+		return 0, serErr
 	}
 	if memDelta != 0 {
 		db.updateMemoryUsage(memDelta)
@@ -673,8 +630,8 @@ func (db *Database) zRemRangeByRankLocked(key string, start, stop int) (int64, e
 		if err := db.persistenceDelete(key); err != nil {
 			return 0, err
 		}
-	} else if lsmBytes != nil {
-		if err := db.persistencePut(key, lsmBytes); err != nil {
+	} else if encodedValue != nil {
+		if err := db.persistencePut(key, encodedValue); err != nil {
 			return 0, err
 		}
 	}
@@ -685,15 +642,13 @@ func (db *Database) zRemRangeByRankLocked(key string, start, stop int) (int64, e
 }
 
 func (db *Database) zRemRangeByScoreLocked(key string, min, max float64) (int64, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return 0, err
-	}
+	db.getLiveValue(key)
 
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
 	var memDelta int64
-	var lsmBytes []byte
+	var encodedValue []byte
 	var deleteKey bool
 	var serErr error
 	var removed int64
@@ -726,7 +681,7 @@ func (db *Database) zRemRangeByScoreLocked(key string, min, max float64) (int64,
 		if db.hasPersistence() {
 			b, err := dv.Serialize()
 			if err == nil {
-				lsmBytes = b
+				encodedValue = b
 			} else {
 				serErr = err
 			}
@@ -735,12 +690,8 @@ func (db *Database) zRemRangeByScoreLocked(key string, min, max float64) (int64,
 	sh.lock.Unlock()
 
 	if serErr != nil {
-		db.recordLSMError(serErr)
-		if db.persistenceWriteMode() == "weak" {
-			logger.Error("Failed to serialize value for key %s: %v", key, serErr)
-		} else {
-			return 0, serErr
-		}
+		db.recordPersistenceError(serErr)
+		return 0, serErr
 	}
 	if memDelta != 0 {
 		db.updateMemoryUsage(memDelta)
@@ -749,8 +700,8 @@ func (db *Database) zRemRangeByScoreLocked(key string, min, max float64) (int64,
 		if err := db.persistenceDelete(key); err != nil {
 			return 0, err
 		}
-	} else if lsmBytes != nil {
-		if err := db.persistencePut(key, lsmBytes); err != nil {
+	} else if encodedValue != nil {
+		if err := db.persistencePut(key, encodedValue); err != nil {
 			return 0, err
 		}
 	}
@@ -761,15 +712,13 @@ func (db *Database) zRemRangeByScoreLocked(key string, min, max float64) (int64,
 }
 
 func (db *Database) zPopLocked(key string, max bool) ([]string, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return nil, err
-	}
+	db.getLiveValue(key)
 
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
 	var memDelta int64
-	var lsmBytes []byte
+	var encodedValue []byte
 	var deleteKey bool
 	var serErr error
 	var item datastruct.ZSetMember
@@ -813,7 +762,7 @@ func (db *Database) zPopLocked(key string, max bool) ([]string, error) {
 		if db.hasPersistence() {
 			b, err := dv.Serialize()
 			if err == nil {
-				lsmBytes = b
+				encodedValue = b
 			} else {
 				serErr = err
 			}
@@ -822,12 +771,8 @@ func (db *Database) zPopLocked(key string, max bool) ([]string, error) {
 	sh.lock.Unlock()
 
 	if serErr != nil {
-		db.recordLSMError(serErr)
-		if db.persistenceWriteMode() == "weak" {
-			logger.Error("Failed to serialize value for key %s: %v", key, serErr)
-		} else {
-			return nil, serErr
-		}
+		db.recordPersistenceError(serErr)
+		return nil, serErr
 	}
 	if memDelta != 0 {
 		db.updateMemoryUsage(memDelta)
@@ -836,8 +781,8 @@ func (db *Database) zPopLocked(key string, max bool) ([]string, error) {
 		if err := db.persistenceDelete(key); err != nil {
 			return nil, err
 		}
-	} else if lsmBytes != nil {
-		if err := db.persistencePut(key, lsmBytes); err != nil {
+	} else if encodedValue != nil {
+		if err := db.persistencePut(key, encodedValue); err != nil {
 			return nil, err
 		}
 	}
@@ -846,9 +791,7 @@ func (db *Database) zPopLocked(key string, max bool) ([]string, error) {
 }
 
 func (db *Database) zScanLocked(key string, cursor int, pattern string, count int) (int, []string, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return 0, nil, err
-	}
+	db.getLiveValue(key)
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
@@ -1001,9 +944,7 @@ func (db *Database) zsetOp(keys []string, weights []float64, aggregate string, m
 }
 
 func (db *Database) zsetSnapshot(key string) (map[string]float64, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return nil, err
-	}
+	db.getLiveValue(key)
 
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()

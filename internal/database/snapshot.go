@@ -199,9 +199,6 @@ func captureSnapshotLocked(dbs []*Database) (snapshotImage, error) {
 		if db.closed {
 			return nil, fmt.Errorf("capture database %d: %w", i, errDatabaseClosed)
 		}
-		if db.rustEngine != nil {
-			return nil, fmt.Errorf("capture database %d: snapshots require a resident Go database", i)
-		}
 		for shardIndex := range db.shards {
 			for key, value := range db.shards[shardIndex].data {
 				if value.ExpireTime != 0 && now > value.ExpireTime {

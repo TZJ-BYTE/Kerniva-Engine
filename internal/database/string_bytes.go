@@ -11,7 +11,6 @@ import (
 
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
 	"github.com/TZJ-BYTE/Kerniva/internal/writetrace"
-	"github.com/TZJ-BYTE/Kerniva/pkg/logger"
 )
 
 func (db *Database) setStringBytesLocked(key, value []byte) error {
@@ -73,12 +72,8 @@ func (db *Database) setStringBytesLocked(key, value []byte) error {
 	if db.hasPersistence() {
 		dataBytes, err := dv.Serialize()
 		if err != nil {
-			db.recordLSMError(err)
-			if db.persistenceWriteMode() == "weak" {
-				logger.Error("Failed to serialize value for key %s: %v", k, err)
-			} else {
-				return err
-			}
+			db.recordPersistenceError(err)
+			return err
 		} else {
 			if err := db.persistencePut(k, dataBytes); err != nil {
 				return err
@@ -109,9 +104,7 @@ func (db *Database) setStringBytesWithExpiryOptionsLocked(key, value []byte, ttl
 	}
 
 	k := bytesToString(key)
-	if _, _, err := db.getLiveValue(k); err != nil {
-		return false, err
-	}
+	db.getLiveValue(k)
 	shard := db.getShard(k)
 	nowMs := time.Now().UnixMilli()
 
@@ -186,11 +179,7 @@ func (db *Database) setStringBytesWithExpiryOptionsLocked(key, value []byte, ttl
 	if db.hasPersistence() {
 		dataBytes, err := dv.Serialize()
 		if err != nil {
-			db.recordLSMError(err)
-			if db.persistenceWriteMode() == "weak" {
-				logger.Error("Failed to serialize value for key %s: %v", stableKey, err)
-				return true, nil
-			}
+			db.recordPersistenceError(err)
 			return true, err
 		}
 		if err := db.persistencePut(stableKey, dataBytes); err != nil {
@@ -228,9 +217,7 @@ func (db *Database) changeStringInteger(key []byte, delta int64, subtract bool) 
 	}
 
 	k := bytesToString(key)
-	if _, _, err := db.getLiveValue(k); err != nil {
-		return 0, err
-	}
+	db.getLiveValue(k)
 	shard := db.getShard(k)
 
 	var out int64
@@ -315,12 +302,8 @@ func (db *Database) changeStringInteger(key []byte, delta int64, subtract bool) 
 	if db.hasPersistence() {
 		dataBytes, err := dv.Serialize()
 		if err != nil {
-			db.recordLSMError(err)
-			if db.persistenceWriteMode() == "weak" {
-				logger.Error("Failed to serialize value for key %s: %v", k, err)
-			} else {
-				return 0, err
-			}
+			db.recordPersistenceError(err)
+			return 0, err
 		} else {
 			if err := db.persistencePut(k, dataBytes); err != nil {
 				return 0, err
@@ -338,9 +321,7 @@ func (db *Database) appendStringBytesLocked(key, suffix []byte) (int64, error) {
 	}
 
 	k := bytesToString(key)
-	if _, _, err := db.getLiveValue(k); err != nil {
-		return 0, err
-	}
+	db.getLiveValue(k)
 
 	shard := db.getShard(k)
 	nowMs := time.Now().UnixMilli()
@@ -394,12 +375,8 @@ func (db *Database) appendStringBytesLocked(key, suffix []byte) (int64, error) {
 	if db.hasPersistence() {
 		dataBytes, err := dv.Serialize()
 		if err != nil {
-			db.recordLSMError(err)
-			if db.persistenceWriteMode() == "weak" {
-				logger.Error("Failed to serialize value for key %s: %v", stableKey, err)
-			} else {
-				return 0, err
-			}
+			db.recordPersistenceError(err)
+			return 0, err
 		} else {
 			if err := db.persistencePut(stableKey, dataBytes); err != nil {
 				return 0, err
@@ -436,9 +413,7 @@ func (db *Database) incrByFloatStringBytesLocked(key []byte, delta float64) (str
 	}
 
 	k := bytesToString(key)
-	if _, _, err := db.getLiveValue(k); err != nil {
-		return "", err
-	}
+	db.getLiveValue(k)
 	shard := db.getShard(k)
 
 	var out float64
@@ -495,12 +470,8 @@ func (db *Database) incrByFloatStringBytesLocked(key []byte, delta float64) (str
 	if db.hasPersistence() {
 		dataBytes, err := dv.Serialize()
 		if err != nil {
-			db.recordLSMError(err)
-			if db.persistenceWriteMode() == "weak" {
-				logger.Error("Failed to serialize value for key %s: %v", k, err)
-			} else {
-				return "", err
-			}
+			db.recordPersistenceError(err)
+			return "", err
 		} else if err := db.persistencePut(k, dataBytes); err != nil {
 			return "", err
 		}
@@ -545,9 +516,7 @@ func (db *Database) setRangeStringBytesLocked(key []byte, offset int, value []by
 	}
 
 	k := bytesToString(key)
-	if _, _, err := db.getLiveValue(k); err != nil {
-		return 0, err
-	}
+	db.getLiveValue(k)
 	shard := db.getShard(k)
 	nowMs := time.Now().UnixMilli()
 
@@ -608,12 +577,8 @@ func (db *Database) setRangeStringBytesLocked(key []byte, offset int, value []by
 	if db.hasPersistence() {
 		dataBytes, err := dv.Serialize()
 		if err != nil {
-			db.recordLSMError(err)
-			if db.persistenceWriteMode() == "weak" {
-				logger.Error("Failed to serialize value for key %s: %v", stableKey, err)
-			} else {
-				return 0, err
-			}
+			db.recordPersistenceError(err)
+			return 0, err
 		} else if err := db.persistencePut(stableKey, dataBytes); err != nil {
 			return 0, err
 		}
@@ -657,9 +622,7 @@ func (db *Database) setBitStringBytesLocked(key []byte, offset int64, bit int) (
 	}
 
 	k := bytesToString(key)
-	if _, _, err := db.getLiveValue(k); err != nil {
-		return 0, err
-	}
+	db.getLiveValue(k)
 	shard := db.getShard(k)
 	nowMs := time.Now().UnixMilli()
 
@@ -728,12 +691,8 @@ func (db *Database) setBitStringBytesLocked(key []byte, offset int64, bit int) (
 	if db.hasPersistence() {
 		dataBytes, err := dv.Serialize()
 		if err != nil {
-			db.recordLSMError(err)
-			if db.persistenceWriteMode() == "weak" {
-				logger.Error("Failed to serialize value for key %s: %v", stableKey, err)
-			} else {
-				return 0, err
-			}
+			db.recordPersistenceError(err)
+			return 0, err
 		} else if err := db.persistencePut(stableKey, dataBytes); err != nil {
 			return 0, err
 		}

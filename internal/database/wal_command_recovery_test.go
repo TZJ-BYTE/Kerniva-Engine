@@ -8,14 +8,11 @@ import (
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
 )
 
-func TestLazyLoadStringMetaAndMutationCommands(t *testing.T) {
+func TestRecoveredStringMetaAndMutationCommands(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &DatabaseConfig{
-		Type:              Persistent,
-		DataDir:           dir,
-		Options:           DefaultEngineOptions(),
-		ColdStartStrategy: "lazy_load",
-		WriteMode:         "strong",
+		Type:    Persistent,
+		DataDir: dir,
 	}
 
 	db1, err := NewDatabaseWithConfig(0, cfg)
@@ -82,14 +79,11 @@ func TestLazyLoadStringMetaAndMutationCommands(t *testing.T) {
 	}
 }
 
-func TestLazyLoadCollectionsAndKeyEnumeration(t *testing.T) {
+func TestRecoveredCollectionsAndKeyEnumeration(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &DatabaseConfig{
-		Type:              Persistent,
-		DataDir:           dir,
-		Options:           DefaultEngineOptions(),
-		ColdStartStrategy: "lazy_load",
-		WriteMode:         "strong",
+		Type:    Persistent,
+		DataDir: dir,
 	}
 
 	db1, err := NewDatabaseWithConfig(0, cfg)
@@ -132,49 +126,49 @@ func TestLazyLoadCollectionsAndKeyEnumeration(t *testing.T) {
 	defer db2.Close()
 
 	if got, ok, err := db2.HGet("hash", "f1"); err != nil || !ok || got != "v1" {
-		t.Fatalf("lazy hget: got=%q ok=%v err=%v", got, ok, err)
+		t.Fatalf("recovered hget: got=%q ok=%v err=%v", got, ok, err)
 	}
 	if n, err := db2.LLen("list"); err != nil || n != 2 {
-		t.Fatalf("lazy llen: n=%d err=%v", n, err)
+		t.Fatalf("recovered llen: n=%d err=%v", n, err)
 	}
 	if n, err := db2.LPush("list", []string{"c"}); err != nil || n != 3 {
-		t.Fatalf("lazy lpush existing list: n=%d err=%v", n, err)
+		t.Fatalf("recovered lpush existing list: n=%d err=%v", n, err)
 	}
 	if ok, err := db2.SIsMember("set", "x"); err != nil || !ok {
-		t.Fatalf("lazy sismember: ok=%v err=%v", ok, err)
+		t.Fatalf("recovered sismember: ok=%v err=%v", ok, err)
 	}
 	if cursor, members, err := db2.SScan("set", 0, "x", 10); err != nil || cursor != 0 || len(members) != 1 || members[0] != "x" {
-		t.Fatalf("lazy sscan: cursor=%d members=%v err=%v", cursor, members, err)
+		t.Fatalf("recovered sscan: cursor=%d members=%v err=%v", cursor, members, err)
 	}
 	if score, ok, err := db2.ZScore("zset", "m2"); err != nil || !ok || score != 2 {
-		t.Fatalf("lazy zscore: score=%v ok=%v err=%v", score, ok, err)
+		t.Fatalf("recovered zscore: score=%v ok=%v err=%v", score, ok, err)
 	}
 	if scores, err := db2.ZMScore("zset", []string{"m1", "missing"}); err != nil || scores[0] == nil || *scores[0] != 1 || scores[1] != nil {
-		t.Fatalf("lazy zmscore: scores=%v err=%v", scores, err)
+		t.Fatalf("recovered zmscore: scores=%v err=%v", scores, err)
 	}
 	if rank, ok, err := db2.ZRank("zset", "m1", false); err != nil || !ok || rank != 0 {
-		t.Fatalf("lazy zrank: rank=%d ok=%v err=%v", rank, ok, err)
+		t.Fatalf("recovered zrank: rank=%d ok=%v err=%v", rank, ok, err)
 	}
 	if member, score, ok, err := db2.ZRandMember("zset"); err != nil || !ok || (member != "m1" && member != "m2") || (score != 1 && score != 2) {
-		t.Fatalf("lazy zrandmember: member=%q score=%v ok=%v err=%v", member, score, ok, err)
+		t.Fatalf("recovered zrandmember: member=%q score=%v ok=%v err=%v", member, score, ok, err)
 	}
 	if n, err := db2.SInterStore("set:dst", []string{"set", "set3"}); err != nil || n != 1 {
-		t.Fatalf("lazy sinterstore: n=%d err=%v", n, err)
+		t.Fatalf("recovered sinterstore: n=%d err=%v", n, err)
 	}
 	if card, err := db2.SCard("set:dst"); err != nil || card != 1 {
-		t.Fatalf("lazy scard set:dst: card=%d err=%v", card, err)
+		t.Fatalf("recovered scard set:dst: card=%d err=%v", card, err)
 	}
 	if moved, err := db2.SMove("set", "set2", "x"); err != nil || !moved {
-		t.Fatalf("lazy smove: moved=%v err=%v", moved, err)
+		t.Fatalf("recovered smove: moved=%v err=%v", moved, err)
 	}
 	if card, err := db2.SCard("set2"); err != nil || card != 1 {
-		t.Fatalf("lazy scard set2: card=%d err=%v", card, err)
+		t.Fatalf("recovered scard set2: card=%d err=%v", card, err)
 	}
 	if removed, err := db2.ZRemRangeByRank("zset", 0, 0); err != nil || removed != 1 {
-		t.Fatalf("lazy zremrangebyrank: removed=%d err=%v", removed, err)
+		t.Fatalf("recovered zremrangebyrank: removed=%d err=%v", removed, err)
 	}
 	if v, ok, err := db2.LPop("single"); err != nil || !ok || v != "only" {
-		t.Fatalf("lazy lpop single: v=%q ok=%v err=%v", v, ok, err)
+		t.Fatalf("recovered lpop single: v=%q ok=%v err=%v", v, ok, err)
 	}
 	if db2.Exists("single") {
 		t.Fatalf("expected single list key removed after last pop")
@@ -193,14 +187,11 @@ func TestLazyLoadCollectionsAndKeyEnumeration(t *testing.T) {
 	}
 }
 
-func TestLazyLoadListExtensionCommandsAfterRestart(t *testing.T) {
+func TestRecoveredListExtensionCommandsAfterRestart(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &DatabaseConfig{
-		Type:              Persistent,
-		DataDir:           dir,
-		Options:           DefaultEngineOptions(),
-		ColdStartStrategy: "lazy_load",
-		WriteMode:         "strong",
+		Type:    Persistent,
+		DataDir: dir,
 	}
 
 	db1, err := NewDatabaseWithConfig(0, cfg)
@@ -220,19 +211,19 @@ func TestLazyLoadListExtensionCommandsAfterRestart(t *testing.T) {
 	}
 
 	if n, err := db2.LPushX("movesrc", []string{"z"}); err != nil || n != 6 {
-		t.Fatalf("lazy lpushx: n=%d err=%v", n, err)
+		t.Fatalf("recovered lpushx: n=%d err=%v", n, err)
 	}
 	if n, err := db2.RPushX("missing", []string{"x"}); err != nil || n != 0 {
-		t.Fatalf("lazy rpushx missing: n=%d err=%v", n, err)
+		t.Fatalf("recovered rpushx missing: n=%d err=%v", n, err)
 	}
 	if positions, err := db2.LPos("movesrc", "a", 2, 0, 0); err != nil || len(positions) != 2 || positions[0] != 3 || positions[1] != 5 {
-		t.Fatalf("lazy lpos: positions=%v err=%v", positions, err)
+		t.Fatalf("recovered lpos: positions=%v err=%v", positions, err)
 	}
 	if moved, ok, err := db2.LMove("movesrc", "movedst", false, true); err != nil || !ok || moved != "a" {
-		t.Fatalf("lazy lmove: moved=%q ok=%v err=%v", moved, ok, err)
+		t.Fatalf("recovered lmove: moved=%q ok=%v err=%v", moved, ok, err)
 	}
 	if removed, err := db2.LRem("movesrc", -1, "a"); err != nil || removed != 1 {
-		t.Fatalf("lazy lrem: removed=%d err=%v", removed, err)
+		t.Fatalf("recovered lrem: removed=%d err=%v", removed, err)
 	}
 	if err := db2.Close(); err != nil {
 		t.Fatalf("close db2: %v", err)
@@ -252,14 +243,11 @@ func TestLazyLoadListExtensionCommandsAfterRestart(t *testing.T) {
 	}
 }
 
-func TestLazyLoadSetStoreCommandsAfterRestart(t *testing.T) {
+func TestRecoveredSetStoreCommandsAfterRestart(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &DatabaseConfig{
-		Type:              Persistent,
-		DataDir:           dir,
-		Options:           DefaultEngineOptions(),
-		ColdStartStrategy: "lazy_load",
-		WriteMode:         "strong",
+		Type:    Persistent,
+		DataDir: dir,
 	}
 
 	db1, err := NewDatabaseWithConfig(0, cfg)
@@ -284,19 +272,19 @@ func TestLazyLoadSetStoreCommandsAfterRestart(t *testing.T) {
 		t.Fatalf("open db2: %v", err)
 	}
 	if n, err := db2.SUnionStore("set:union", []string{"set1", "set2"}); err != nil || n != 3 {
-		t.Fatalf("lazy sunionstore: n=%d err=%v", n, err)
+		t.Fatalf("recovered sunionstore: n=%d err=%v", n, err)
 	}
 	if n, err := db2.SDiffStore("set:diff", []string{"set1", "set2"}); err != nil || n != 1 {
-		t.Fatalf("lazy sdiffstore: n=%d err=%v", n, err)
+		t.Fatalf("recovered sdiffstore: n=%d err=%v", n, err)
 	}
 	if n, err := db2.SDiffStore("set:gone", []string{"set1", "set1"}); err != nil || n != 0 {
-		t.Fatalf("lazy sdiffstore empty: n=%d err=%v", n, err)
+		t.Fatalf("recovered sdiffstore empty: n=%d err=%v", n, err)
 	}
 	if card, err := db2.SInterCard([]string{"set1", "set2"}, 0); err != nil || card != 1 {
-		t.Fatalf("lazy sintercard: card=%d err=%v", card, err)
+		t.Fatalf("recovered sintercard: card=%d err=%v", card, err)
 	}
 	if card, err := db2.SInterCard([]string{"set1", "set2"}, 1); err != nil || card != 1 {
-		t.Fatalf("lazy sintercard limit: card=%d err=%v", card, err)
+		t.Fatalf("recovered sintercard limit: card=%d err=%v", card, err)
 	}
 	if err := db2.Close(); err != nil {
 		t.Fatalf("close db2: %v", err)

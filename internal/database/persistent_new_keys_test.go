@@ -7,8 +7,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/TZJ-BYTE/Kerniva/config"
 )
 
 func TestGoLogNewKeyFailurePreservesConcurrentCommit(t *testing.T) {
@@ -198,8 +196,8 @@ func TestGoLogTTLReadRetainsExclusiveFallbackAcrossDeadline(t *testing.T) {
 func openGroupedGoLogTestDB(t *testing.T, budget int64) (*Database, *DatabaseConfig) {
 	t.Helper()
 	cfg := &DatabaseConfig{
-		Type: Persistent, StorageBackend: config.StorageGoLog, DataDir: t.TempDir(),
-		ColdStartStrategy: "load_all", Durability: "sync", MaxMemory: budget,
+		Type: Persistent, DataDir: t.TempDir(),
+		Durability: "sync", MaxMemory: budget,
 		MaxMemoryPolicy: "noeviction", GoLogGroupMax: 8,
 	}
 	db, err := NewDatabaseWithConfig(0, cfg)

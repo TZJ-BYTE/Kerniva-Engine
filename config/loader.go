@@ -10,32 +10,24 @@ import (
 
 func defaultConfigNoEnv() *Config {
 	return &Config{
-		Host:             "127.0.0.1",
-		Port:             16379,
-		NetworkType:      "std",
-		RespMaxBulkLen:   64 << 20,
-		RespMaxArrayLen:  1 << 20,
-		DBCount:          16,
-		StorageBackend:   StorageLegacy,
-		RustMemoryShards: 16,
-		MaxMemory:        256 * 1024 * 1024,
-		MaxMemoryPolicy:  "noeviction",
+		Host:            "127.0.0.1",
+		Port:            16379,
+		NetworkType:     "gnet",
+		RespMaxBulkLen:  64 << 20,
+		RespMaxArrayLen: 1 << 20,
+		DBCount:         16,
+		StorageBackend:  StorageGoLog,
+		MaxMemory:       256 * 1024 * 1024,
+		MaxMemoryPolicy: "noeviction",
 
-		RustMemoryReadDuringSync: false,
-		RustMemoryGroupMax:       1,
-
-		PersistenceEnabled:       true,
-		PersistenceType:          "kerniva",
-		DataDir:                  "./data",
-		ColdStartStrategy:        "lazy_load",
-		PersistenceWriteMode:     "strong",
-		PersistenceDurability:    "sync",
-		EngineSegmentSize:        4 << 20,
-		EngineCheckpointAfterOps: 1024,
-
-		AOFEnabled: false,
-		AOFPath:    "./data/appendonly.aof",
-		RDBPath:    "./data/dump.rdb",
+		PersistenceEnabled:     true,
+		DataDir:                "./data",
+		ColdStartStrategy:      "load_all",
+		PersistenceWriteMode:   "strong",
+		PersistenceDurability:  "sync",
+		EngineSegmentSize:      4 << 20,
+		GoLogSegmentAgeSeconds: 30,
+		GoLogGroupMax:          8,
 
 		LogLevel:      "info",
 		LogPath:       "./logs/kerniva.log",
@@ -54,10 +46,22 @@ func LoadFromFile(path string) (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Set the implicit group limit before loading explicit file and environment
+	// values, so an explicit incompatible group still fails validation.
+	var durability struct {
+		Value string `yaml:"persistence_durability"`
+	}
+	if err := yaml.Unmarshal(b, &durability); err != nil {
+		return nil, fmt.Errorf("parse config file: %w", err)
+	}
+	cfg.setDefaultGroupLimit(durability.Value)
 	decoder := yaml.NewDecoder(bytes.NewReader(b))
 	decoder.KnownFields(true)
 	if err := decoder.Decode(cfg); err != nil {
 		return nil, fmt.Errorf("parse config file: %w", err)
+	}
+	if cfg.StorageBackend != StorageGoLog {
+		return nil, fmt.Errorf("unsupported storage_backend %q in %s; supported backend is go-log", cfg.StorageBackend, path)
 	}
 	cfg.applyEnvOverrides()
 	if err := cfg.Validate(); err != nil {

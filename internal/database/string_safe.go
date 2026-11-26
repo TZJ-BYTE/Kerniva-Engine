@@ -9,10 +9,7 @@ import (
 
 func (db *Database) getStringBytesCopyLocked(key []byte) ([]byte, bool, error) {
 	k := bytesToString(key)
-	dv, exists, err := db.getLiveValue(k)
-	if err != nil {
-		return nil, false, err
-	}
+	dv, exists := db.getLiveValue(k)
 	if !exists || dv == nil {
 		return nil, false, nil
 	}

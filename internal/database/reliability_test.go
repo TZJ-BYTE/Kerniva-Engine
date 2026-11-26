@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,7 +16,7 @@ import (
 
 func persistentTestDB(t *testing.T, budget int64) (*Database, *DatabaseConfig) {
 	t.Helper()
-	cfg := &DatabaseConfig{Type: Persistent, DataDir: t.TempDir(), ColdStartStrategy: "lazy_load", Durability: "sync", MaxMemory: budget, MaxMemoryPolicy: "noeviction"}
+	cfg := &DatabaseConfig{Type: Persistent, DataDir: t.TempDir(), Durability: "sync", MaxMemory: budget, MaxMemoryPolicy: "noeviction"}
 	db, err := NewDatabaseWithConfig(0, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -39,7 +40,7 @@ func TestFailedCommitRestoresCacheAndVersions(t *testing.T) {
 	}
 	version := watchKeyForTest(t, db, "a")
 	epoch := db.ModEpoch()
-	if err := db.rustEngine.Close(); err != nil {
+	if err := db.goLog.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.MSetStringBytes([][]byte{[]byte("a"), []byte("new"), []byte("b"), []byte("new")}); err == nil {
@@ -94,8 +95,8 @@ func TestMemoryBudgetConcurrentAdmissionAndAtomicBatch(t *testing.T) {
 	}
 }
 
-func TestPersistentCacheBoundedAcrossRestart(t *testing.T) {
-	db, cfg := persistentTestDB(t, 96)
+func TestPersistentBudgetAcrossRestart(t *testing.T) {
+	db, cfg := persistentTestDB(t, 4096)
 	for i := 0; i < 24; i++ {
 		if err := db.SetStringBytes([]byte(fmt.Sprint(i)), []byte("01234567890123456789012345678901")); err != nil {
 			t.Fatal(err)
@@ -115,7 +116,7 @@ func TestPersistentCacheBoundedAcrossRestart(t *testing.T) {
 	for i := 0; i < 24; i++ {
 		requireString(t, reopened, fmt.Sprint(i), "01234567890123456789012345678901")
 		if atomic.LoadInt64(&reopened.usedMemory) > cfg.MaxMemory {
-			t.Fatal("read cache exceeds budget")
+			t.Fatal("resident data exceeds budget")
 		}
 	}
 	if err := reopened.Clear(); err != nil {
@@ -166,9 +167,10 @@ func TestManagerUsesConfiguredBudgetAndPropagatesOpenErrors(t *testing.T) {
 	persistent, settings := persistentTestDB(t, 4096)
 	_ = persistent
 	cfg.PersistenceEnabled = true
+	cfg.MaxMemoryPolicy = "noeviction"
 	cfg.DataDir = settings.DataDir
 	// The manager uses db_0, so hold that exact directory open first.
-	settings.DataDir = cfg.DataDir + "/db_0"
+	settings.DataDir = filepath.Join(cfg.DataDir, "go-log-v1", "db_0")
 	held, err := NewDatabaseWithConfig(0, settings)
 	if err != nil {
 		t.Fatal(err)

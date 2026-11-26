@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
-	"github.com/TZJ-BYTE/Kerniva/pkg/logger"
 )
 
 type streamID struct {
@@ -155,9 +154,7 @@ func (db *Database) xAddLocked(key, rawID string, fields []string, maxLen int, n
 	if len(fields) == 0 || len(fields)%2 != 0 {
 		return "", fmt.Errorf("ERR wrong number of arguments for 'xadd' command")
 	}
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return "", err
-	}
+	db.getLiveValue(key)
 	if !db.evictIfNeeded() {
 		return "", fmt.Errorf("OOM command not allowed when used memory (%d) > 'maxmemory' (%d)", db.usedMemory, db.maxMemory)
 	}
@@ -167,7 +164,7 @@ func (db *Database) xAddLocked(key, rawID string, fields []string, maxLen int, n
 
 	var memDelta int64
 	var stableKey string
-	var lsmBytes []byte
+	var encodedValue []byte
 	var serErr error
 	var createdID string
 
@@ -237,7 +234,7 @@ func (db *Database) xAddLocked(key, rawID string, fields []string, maxLen int, n
 	if db.hasPersistence() {
 		b, err := dv.Serialize()
 		if err == nil {
-			lsmBytes = b
+			encodedValue = b
 		} else {
 			serErr = err
 		}
@@ -245,18 +242,14 @@ func (db *Database) xAddLocked(key, rawID string, fields []string, maxLen int, n
 	sh.lock.Unlock()
 
 	if serErr != nil {
-		db.recordLSMError(serErr)
-		if db.persistenceWriteMode() == "weak" {
-			logger.Error("Failed to serialize value for key %s: %v", stableKey, serErr)
-		} else {
-			return "", serErr
-		}
+		db.recordPersistenceError(serErr)
+		return "", serErr
 	}
 	if memDelta != 0 {
 		db.updateMemoryUsage(memDelta)
 	}
-	if lsmBytes != nil {
-		if err := db.persistencePut(stableKey, lsmBytes); err != nil {
+	if encodedValue != nil {
+		if err := db.persistencePut(stableKey, encodedValue); err != nil {
 			return "", err
 		}
 	}
@@ -265,9 +258,7 @@ func (db *Database) xAddLocked(key, rawID string, fields []string, maxLen int, n
 }
 
 func (db *Database) xLenLocked(key string) (int64, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return 0, err
-	}
+	db.getLiveValue(key)
 
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
@@ -288,9 +279,7 @@ func (db *Database) xLenLocked(key string) (int64, error) {
 }
 
 func (db *Database) xRangeLocked(key, start, end string, count int, reverse bool) ([]datastruct.StreamEntry, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return nil, err
-	}
+	db.getLiveValue(key)
 
 	startID, err := parseStreamBound(start, false)
 	if err != nil {
@@ -359,15 +348,13 @@ func (db *Database) xDelLocked(key string, ids []string) (int64, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return 0, err
-	}
+	db.getLiveValue(key)
 
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
 	var memDelta int64
-	var lsmBytes []byte
+	var encodedValue []byte
 	var serErr error
 	var removed int64
 
@@ -408,7 +395,7 @@ func (db *Database) xDelLocked(key string, ids []string) (int64, error) {
 	if db.hasPersistence() {
 		b, err := dv.Serialize()
 		if err == nil {
-			lsmBytes = b
+			encodedValue = b
 		} else {
 			serErr = err
 		}
@@ -416,18 +403,14 @@ func (db *Database) xDelLocked(key string, ids []string) (int64, error) {
 	sh.lock.Unlock()
 
 	if serErr != nil {
-		db.recordLSMError(serErr)
-		if db.persistenceWriteMode() == "weak" {
-			logger.Error("Failed to serialize value for key %s: %v", key, serErr)
-		} else {
-			return 0, serErr
-		}
+		db.recordPersistenceError(serErr)
+		return 0, serErr
 	}
 	if memDelta != 0 {
 		db.updateMemoryUsage(memDelta)
 	}
-	if lsmBytes != nil {
-		if err := db.persistencePut(key, lsmBytes); err != nil {
+	if encodedValue != nil {
+		if err := db.persistencePut(key, encodedValue); err != nil {
 			return 0, err
 		}
 	}
@@ -436,15 +419,13 @@ func (db *Database) xDelLocked(key string, ids []string) (int64, error) {
 }
 
 func (db *Database) xTrimLocked(key string, maxLen int) (int64, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return 0, err
-	}
+	db.getLiveValue(key)
 
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
 	var memDelta int64
-	var lsmBytes []byte
+	var encodedValue []byte
 	var serErr error
 	var removed int64
 
@@ -478,7 +459,7 @@ func (db *Database) xTrimLocked(key string, maxLen int) (int64, error) {
 	if db.hasPersistence() {
 		b, err := dv.Serialize()
 		if err == nil {
-			lsmBytes = b
+			encodedValue = b
 		} else {
 			serErr = err
 		}
@@ -486,18 +467,14 @@ func (db *Database) xTrimLocked(key string, maxLen int) (int64, error) {
 	sh.lock.Unlock()
 
 	if serErr != nil {
-		db.recordLSMError(serErr)
-		if db.persistenceWriteMode() == "weak" {
-			logger.Error("Failed to serialize value for key %s: %v", key, serErr)
-		} else {
-			return 0, serErr
-		}
+		db.recordPersistenceError(serErr)
+		return 0, serErr
 	}
 	if memDelta != 0 {
 		db.updateMemoryUsage(memDelta)
 	}
-	if lsmBytes != nil {
-		if err := db.persistencePut(key, lsmBytes); err != nil {
+	if encodedValue != nil {
+		if err := db.persistencePut(key, encodedValue); err != nil {
 			return 0, err
 		}
 	}
@@ -522,9 +499,7 @@ func (db *Database) xReadLocked(keys []string, ids []string, count int) ([]XRead
 	for ki := range keys {
 		key := keys[ki]
 		rawID := ids[ki]
-		if _, _, err := db.getLiveValue(key); err != nil {
-			return nil, err
-		}
+		db.getLiveValue(key)
 
 		// Resolve "$" to the current last ID of the stream
 		if rawID == "$" {
@@ -590,14 +565,12 @@ func (db *Database) xReadLocked(keys []string, ids []string, count int) ([]XRead
 
 // XGroupCreate 创建消费者组
 func (db *Database) xGroupCreateLocked(key, groupName, startID string, mkStream bool) error {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return err
-	}
+	db.getLiveValue(key)
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
 	var memDelta int64
-	var lsmBytes []byte
+	var encodedValue []byte
 	var serErr error
 
 	sh.lock.Lock()
@@ -659,7 +632,7 @@ func (db *Database) xGroupCreateLocked(key, groupName, startID string, mkStream 
 	if db.hasPersistence() {
 		b, err := dv.Serialize()
 		if err == nil {
-			lsmBytes = b
+			encodedValue = b
 		} else {
 			serErr = err
 		}
@@ -667,14 +640,14 @@ func (db *Database) xGroupCreateLocked(key, groupName, startID string, mkStream 
 	sh.lock.Unlock()
 
 	if serErr != nil {
-		db.recordLSMError(serErr)
+		db.recordPersistenceError(serErr)
 		return nil
 	}
 	if memDelta != 0 {
 		db.updateMemoryUsage(memDelta)
 	}
-	if lsmBytes != nil {
-		if err := db.persistencePut(key, lsmBytes); err != nil {
+	if encodedValue != nil {
+		if err := db.persistencePut(key, encodedValue); err != nil {
 			return err
 		}
 	}
@@ -684,14 +657,12 @@ func (db *Database) xGroupCreateLocked(key, groupName, startID string, mkStream 
 
 // XGroupDestroy 销毁消费者组
 func (db *Database) xGroupDestroyLocked(key, groupName string) (int64, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return 0, err
-	}
+	db.getLiveValue(key)
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
 	var memDelta int64
-	var lsmBytes []byte
+	var encodedValue []byte
 	var serErr error
 	var destroyed int64
 
@@ -727,7 +698,7 @@ func (db *Database) xGroupDestroyLocked(key, groupName string) (int64, error) {
 	if db.hasPersistence() {
 		b, err := dv.Serialize()
 		if err == nil {
-			lsmBytes = b
+			encodedValue = b
 		} else {
 			serErr = err
 		}
@@ -735,18 +706,14 @@ func (db *Database) xGroupDestroyLocked(key, groupName string) (int64, error) {
 	sh.lock.Unlock()
 
 	if serErr != nil {
-		db.recordLSMError(serErr)
-		if db.persistenceWriteMode() == "weak" {
-			logger.Error("Failed to serialize value for key %s: %v", key, serErr)
-			return destroyed, nil
-		}
+		db.recordPersistenceError(serErr)
 		return 0, serErr
 	}
 	if memDelta != 0 {
 		db.updateMemoryUsage(memDelta)
 	}
-	if lsmBytes != nil {
-		if err := db.persistencePut(key, lsmBytes); err != nil {
+	if encodedValue != nil {
+		if err := db.persistencePut(key, encodedValue); err != nil {
 			return 0, err
 		}
 	}
@@ -756,14 +723,12 @@ func (db *Database) xGroupDestroyLocked(key, groupName string) (int64, error) {
 
 // XGroupSetID 设置消费者组最后投递 ID
 func (db *Database) xGroupSetIDLocked(key, groupName, lastID string) error {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return err
-	}
+	db.getLiveValue(key)
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
 	var memDelta int64
-	var lsmBytes []byte
+	var encodedValue []byte
 	var serErr error
 
 	sh.lock.Lock()
@@ -805,7 +770,7 @@ func (db *Database) xGroupSetIDLocked(key, groupName, lastID string) error {
 	if db.hasPersistence() {
 		b, err := dv.Serialize()
 		if err == nil {
-			lsmBytes = b
+			encodedValue = b
 		} else {
 			serErr = err
 		}
@@ -813,18 +778,14 @@ func (db *Database) xGroupSetIDLocked(key, groupName, lastID string) error {
 	sh.lock.Unlock()
 
 	if serErr != nil {
-		db.recordLSMError(serErr)
-		if db.persistenceWriteMode() == "weak" {
-			logger.Error("Failed to serialize value for key %s: %v", key, serErr)
-			return nil
-		}
+		db.recordPersistenceError(serErr)
 		return serErr
 	}
 	if memDelta != 0 {
 		db.updateMemoryUsage(memDelta)
 	}
-	if lsmBytes != nil {
-		if err := db.persistencePut(key, lsmBytes); err != nil {
+	if encodedValue != nil {
+		if err := db.persistencePut(key, encodedValue); err != nil {
 			return err
 		}
 	}
@@ -843,14 +804,12 @@ func (db *Database) xReadGroupLocked(groupName, consumerName, key string, id str
 			return nil, err
 		}
 	}
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return nil, err
-	}
+	db.getLiveValue(key)
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
 	var memDelta int64
-	var lsmBytes []byte
+	var encodedValue []byte
 	var serErr error
 
 	sh.lock.Lock()
@@ -976,7 +935,7 @@ func (db *Database) xReadGroupLocked(groupName, consumerName, key string, id str
 	if db.hasPersistence() {
 		b, err := dv.Serialize()
 		if err == nil {
-			lsmBytes = b
+			encodedValue = b
 		} else {
 			serErr = err
 		}
@@ -984,17 +943,14 @@ func (db *Database) xReadGroupLocked(groupName, consumerName, key string, id str
 	sh.lock.Unlock()
 
 	if serErr != nil {
-		db.recordLSMError(serErr)
-		if db.persistenceWriteMode() == "strong" {
-			return nil, serErr
-		}
-		logger.Error("Failed to serialize value for key %s: %v", key, serErr)
+		db.recordPersistenceError(serErr)
+		return nil, serErr
 	}
 	if memDelta != 0 {
 		db.updateMemoryUsage(memDelta)
 	}
-	if lsmBytes != nil {
-		if err := db.persistencePut(key, lsmBytes); err != nil {
+	if encodedValue != nil {
+		if err := db.persistencePut(key, encodedValue); err != nil {
 			return nil, err
 		}
 	}
@@ -1004,14 +960,12 @@ func (db *Database) xReadGroupLocked(groupName, consumerName, key string, id str
 
 // XAck 确认消费组消息
 func (db *Database) xAckLocked(key, groupName string, ids []string) (int64, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return 0, err
-	}
+	db.getLiveValue(key)
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
 	var memDelta int64
-	var lsmBytes []byte
+	var encodedValue []byte
 	var serErr error
 	var acknowledged int64
 
@@ -1047,7 +1001,7 @@ func (db *Database) xAckLocked(key, groupName string, ids []string) (int64, erro
 	if db.hasPersistence() {
 		b, err := dv.Serialize()
 		if err == nil {
-			lsmBytes = b
+			encodedValue = b
 		} else {
 			serErr = err
 		}
@@ -1055,17 +1009,14 @@ func (db *Database) xAckLocked(key, groupName string, ids []string) (int64, erro
 	sh.lock.Unlock()
 
 	if serErr != nil {
-		db.recordLSMError(serErr)
-		if db.persistenceWriteMode() == "strong" {
-			return 0, serErr
-		}
-		logger.Error("Failed to serialize value for key %s: %v", key, serErr)
+		db.recordPersistenceError(serErr)
+		return 0, serErr
 	}
 	if memDelta != 0 {
 		db.updateMemoryUsage(memDelta)
 	}
-	if lsmBytes != nil {
-		if err := db.persistencePut(key, lsmBytes); err != nil {
+	if encodedValue != nil {
+		if err := db.persistencePut(key, encodedValue); err != nil {
 			return 0, err
 		}
 	}
@@ -1091,9 +1042,7 @@ type XPendingDetail struct {
 
 // XPending 获取 PEL 信息
 func (db *Database) xPendingLocked(key, groupName string, start, end string, count int, consumer string) (interface{}, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return nil, err
-	}
+	db.getLiveValue(key)
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 

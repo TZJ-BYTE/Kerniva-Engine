@@ -3,7 +3,6 @@ package database
 import (
 	"errors"
 	"fmt"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -398,7 +397,7 @@ func TestPersistentFailedPendingWriteDoesNotNotifyOrConsumeMemory(t *testing.T) 
 	used := atomic.LoadInt64(&db.usedMemory)
 	version := watchKeyForTest(t, db, "key")
 	changed := db.ChangeChannel()
-	if err := db.rustEngine.Close(); err != nil {
+	if err := db.goLog.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.SetStringBytes([]byte("key"), []byte("must remain private")); err == nil {
@@ -468,9 +467,9 @@ func TestPersistentLifecycleWaitsForPendingCommit(t *testing.T) {
 	}
 }
 
-func TestPersistentColdExpiredTypeAndBudgetFallback(t *testing.T) {
-	db, cfg := persistentTestDB(t, 96)
-	if err := db.SetStringBytes([]byte("cold"), []byte("on disk")); err != nil {
+func TestPersistentRecoveredKeyCanBeReplaced(t *testing.T) {
+	db, cfg := persistentTestDB(t, 4096)
+	if err := db.SetStringBytes([]byte("recovered"), []byte("on disk")); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.Close(); err != nil {
@@ -481,8 +480,8 @@ func TestPersistentColdExpiredTypeAndBudgetFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	requireString(t, reopened, "cold", "on disk")
-	if err := reopened.SetStringBytes([]byte("cold"), []byte("budget fallback")); err != nil {
+	requireString(t, reopened, "recovered", "on disk")
+	if err := reopened.SetStringBytes([]byte("recovered"), []byte("updated")); err != nil {
 		t.Fatal(err)
 	}
 	if err := reopened.Set("expired", &datastruct.DataValue{
@@ -499,11 +498,11 @@ func TestPersistentColdExpiredTypeAndBudgetFallback(t *testing.T) {
 	if err := reopened.SetStringBytes([]byte("list"), []byte("string")); err != nil {
 		t.Fatal(err)
 	}
-	for key, value := range map[string]string{"cold": "budget fallback", "expired": "fresh", "list": "string"} {
+	for key, value := range map[string]string{"recovered": "updated", "expired": "fresh", "list": "string"} {
 		requireString(t, reopened, key, value)
 	}
 	if reopened.pendingMemory.Load() != 0 || atomic.LoadInt64(&reopened.usedMemory) > reopened.maxMemory {
-		t.Fatal("fallback leaked pending state or exceeded cache budget")
+		t.Fatal("replacement leaked pending state or exceeded memory budget")
 	}
 }
 
@@ -547,64 +546,5 @@ func TestPersistentTTLReadRetainsExclusiveFallbackAcrossDeadline(t *testing.T) {
 	requireString(t, db, "ttl", "new")
 	if db.pendingMemory.Load() != 0 {
 		t.Fatal("TTL replacement leaked pending state")
-	}
-}
-
-func TestPersistentColdFallbackQueuesAndBlocksLaterHotRead(t *testing.T) {
-	db, _ := persistentTestDB(t, 1<<20)
-	key := "pending"
-	other := differentPersistentShard(key)
-	for _, seed := range []string{key, other, "cold"} {
-		if err := db.SetStringBytes([]byte(seed), []byte("old")); err != nil {
-			t.Fatal(err)
-		}
-	}
-	// Unload one decoded value while keeping the durable record available.
-	db.operationMu.Lock()
-	coldShard := db.getShard("cold")
-	coldShard.lock.Lock()
-	coldValue := coldShard.data["cold"]
-	delete(coldShard.data, "cold")
-	db.updateMemoryUsage(-int64(len("cold")) - coldValue.ApproximateSize())
-	coldShard.lock.Unlock()
-	db.operationMu.Unlock()
-
-	barrier := blockPersistentKey(t, db, key, nil)
-	write := make(chan error, 1)
-	go func() { write <- db.SetStringBytes([]byte(key), []byte("new")) }()
-	waitPersistentSignal(t, barrier.entered)
-	coldRead := make(chan error, 1)
-	go func() { coldRead <- waitHotPersistentRead(db, "cold") }()
-	// A held shared lock alone permits TryRLock. Failure proves that the
-	// cold lookup has queued its exclusive fallback before the next GET.
-	deadline := time.Now().Add(5 * time.Second)
-	for db.operationMu.TryRLock() {
-		db.operationMu.RUnlock()
-		if time.Now().After(deadline) {
-			t.Fatal("cold lookup did not queue its exclusive fallback")
-		}
-		runtime.Gosched()
-	}
-	hotRead := make(chan error, 1)
-	started := make(chan struct{})
-	go func() {
-		close(started)
-		hotRead <- waitHotPersistentRead(db, other)
-	}()
-	waitPersistentSignal(t, started)
-	select {
-	case err := <-hotRead:
-		t.Fatalf("later hot read bypassed queued exclusive fallback: %v", err)
-	case <-time.After(30 * time.Millisecond):
-	}
-	barrier.unblock()
-	for _, result := range []<-chan error{write, coldRead, hotRead} {
-		if err := waitPersistentError(t, result); err != nil {
-			t.Fatal(err)
-		}
-	}
-	requireString(t, db, key, "new")
-	if db.pendingMemory.Load() != 0 {
-		t.Fatal("exclusive fallback retained pending write memory")
 	}
 }

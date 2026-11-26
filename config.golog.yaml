@@ -17,6 +17,6 @@ persistence_write_mode: "strong"
 persistence_durability: "sync"
 engine_segment_size: 4194304
 go_log_segment_age_seconds: 30
-go_log_group_max: 8
+# go_log_group_max: 8  # Default with sync durability; none uses 0.
 log_level: "info"
-log_path: "./logs/kerniva-go-log.log"
+log_path: "./logs/kerniva.log"

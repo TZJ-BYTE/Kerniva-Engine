@@ -16,10 +16,12 @@ func TestGnetServer(t *testing.T) {
 	// 随机端口
 	port := 16380
 	cfg := &config.Config{
-		Host:        "127.0.0.1",
-		Port:        port,
-		NetworkType: "gnet",
-		DBCount:     16,
+		StorageBackend:    config.StorageGoLog,
+		ColdStartStrategy: "load_all",
+		Host:              "127.0.0.1",
+		Port:              port,
+		NetworkType:       "gnet",
+		DBCount:           16,
 	}
 
 	srv := server.NewServer(cfg)
@@ -114,10 +116,12 @@ func TestGnetServer(t *testing.T) {
 func TestGnetServerTransactions(t *testing.T) {
 	port := 16381
 	cfg := &config.Config{
-		Host:        "127.0.0.1",
-		Port:        port,
-		NetworkType: "gnet",
-		DBCount:     16,
+		StorageBackend:    config.StorageGoLog,
+		ColdStartStrategy: "load_all",
+		Host:              "127.0.0.1",
+		Port:              port,
+		NetworkType:       "gnet",
+		DBCount:           16,
 	}
 
 	srv := server.NewServer(cfg)
@@ -206,10 +210,12 @@ func TestGnetServerTransactions(t *testing.T) {
 func TestGnetServerBlockingListCommands(t *testing.T) {
 	port := 16382
 	cfg := &config.Config{
-		Host:        "127.0.0.1",
-		Port:        port,
-		NetworkType: "gnet",
-		DBCount:     16,
+		StorageBackend:    config.StorageGoLog,
+		ColdStartStrategy: "load_all",
+		Host:              "127.0.0.1",
+		Port:              port,
+		NetworkType:       "gnet",
+		DBCount:           16,
 	}
 
 	srv := server.NewServer(cfg)
@@ -338,10 +344,12 @@ func TestGnetServerBlockingListCommands(t *testing.T) {
 func TestGnetServerPubSub(t *testing.T) {
 	port := 16383
 	cfg := &config.Config{
-		Host:        "127.0.0.1",
-		Port:        port,
-		NetworkType: "gnet",
-		DBCount:     16,
+		StorageBackend:    config.StorageGoLog,
+		ColdStartStrategy: "load_all",
+		Host:              "127.0.0.1",
+		Port:              port,
+		NetworkType:       "gnet",
+		DBCount:           16,
 	}
 
 	srv := server.NewServer(cfg)
@@ -415,10 +423,12 @@ func TestGnetServerPubSub(t *testing.T) {
 func TestGnetServerPubSubPatternsAndIntrospection(t *testing.T) {
 	port := 16384
 	cfg := &config.Config{
-		Host:        "127.0.0.1",
-		Port:        port,
-		NetworkType: "gnet",
-		DBCount:     16,
+		StorageBackend:    config.StorageGoLog,
+		ColdStartStrategy: "load_all",
+		Host:              "127.0.0.1",
+		Port:              port,
+		NetworkType:       "gnet",
+		DBCount:           16,
 	}
 
 	srv := server.NewServer(cfg)

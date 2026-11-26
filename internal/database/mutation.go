@@ -29,7 +29,7 @@ func (db *Database) beginKeyOperation(key string, write bool) bool {
 		// Go-log keeps all live keys resident, so a missing key needs no disk lookup.
 		// TTL values can cross their deadline after this check. Their normal
 		// lookup may delete persistent state, so retain the exclusive path.
-		canReadShared := (value == nil && db.goLog != nil) || (value != nil && value.ExpireTime == 0)
+		canReadShared := value == nil || value.ExpireTime == 0
 		sh.lock.RUnlock()
 		if !canReadShared {
 			lock := &db.hotLocks[getShardIndex(key)]
@@ -126,7 +126,6 @@ func (db *Database) setMemoryString(key, value []byte) error {
 
 func (db *Database) endKeyOperation(key string, write, parallel bool) {
 	if !parallel {
-		db.trimReadCache()
 		db.operationMu.Unlock()
 		return
 	}
@@ -146,7 +145,7 @@ type memoryBefore struct {
 }
 
 // A mutation owns operationMu exclusively. Durable operations are collected
-// into one engine batch, and cache state is restored if the batch fails.
+// into one engine batch, and resident state is restored if the batch fails.
 type mutationState struct {
 	before     map[string]memoryBefore
 	writes     map[string]rustengine.WriteOp
@@ -223,7 +222,7 @@ func (db *Database) finishMutation(operationErr error) error {
 			sh.data[strings.Clone(key)] = value
 		}
 		atomic.StoreInt64(&db.usedMemory, tx.usedMemory)
-		db.recordLSMError(operationErr)
+		db.recordPersistenceError(operationErr)
 		return operationErr
 	}
 	if len(tx.versions) > 0 {
@@ -233,7 +232,6 @@ func (db *Database) finishMutation(operationErr error) error {
 		}
 		db.BumpKeyVersions(keys...)
 	}
-	db.trimReadCache()
 	return nil
 }
 
@@ -245,33 +243,7 @@ func (db *Database) writeBatchTraced(operations []rustengine.WriteOp, row *write
 }
 
 func (db *Database) endReadOperation() {
-	db.trimReadCache()
 	db.operationMu.Unlock()
-}
-
-// Persistent values remain in the log when their decoded cache entries leave
-// memory. Cache removal does not modify logical keys or WATCH versions.
-func (db *Database) trimReadCache() {
-	if db.rustEngine == nil {
-		return
-	}
-	for i := range db.shards {
-		if atomic.LoadInt64(&db.usedMemory) <= db.maxMemory {
-			return
-		}
-		sh := &db.shards[i]
-		sh.lock.Lock()
-		for key, value := range sh.data {
-			delete(sh.data, key)
-			if value != nil {
-				db.updateMemoryUsage(-int64(len(key)) - value.ApproximateSize())
-			}
-			if atomic.LoadInt64(&db.usedMemory) <= db.maxMemory {
-				break
-			}
-		}
-		sh.lock.Unlock()
-	}
 }
 
 func (db *Database) cloneValue(value *datastruct.DataValue) *datastruct.DataValue {
@@ -280,12 +252,12 @@ func (db *Database) cloneValue(value *datastruct.DataValue) *datastruct.DataValu
 	}
 	data, err := value.Serialize()
 	if err != nil {
-		db.recordLSMError(err)
+		db.recordPersistenceError(err)
 		return nil
 	}
 	copy, err := deserializeDataValue(data)
 	if err != nil {
-		db.recordLSMError(err)
+		db.recordPersistenceError(err)
 		return nil
 	}
 	return copy

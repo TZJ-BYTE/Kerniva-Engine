@@ -37,7 +37,7 @@ func NewGnetServer(cfg *config.Config) network.Server {
 	ctx, cancel := context.WithCancel(context.Background())
 	command.InitDefaultCommands()
 	manager, initErr := database.NewDBManagerChecked(cfg)
-	if !manager.UsesRustMemory() {
+	if initErr == nil {
 		command.SetDBManager(manager)
 	}
 	return &GnetServer{

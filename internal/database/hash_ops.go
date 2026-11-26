@@ -10,13 +10,10 @@ import (
 	"time"
 
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
-	"github.com/TZJ-BYTE/Kerniva/pkg/logger"
 )
 
 func (db *Database) hSetLocked(key, field, value string) (int64, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return 0, err
-	}
+	db.getLiveValue(key)
 	if !db.evictIfNeeded() {
 		return 0, fmt.Errorf("OOM command not allowed when used memory (%d) > 'maxmemory' (%d)", db.usedMemory, db.maxMemory)
 	}
@@ -26,7 +23,7 @@ func (db *Database) hSetLocked(key, field, value string) (int64, error) {
 
 	var memDelta int64
 	var stableKey string
-	var lsmBytes []byte
+	var encodedValue []byte
 	var created int64
 	var serErr error
 
@@ -74,7 +71,7 @@ func (db *Database) hSetLocked(key, field, value string) (int64, error) {
 	if db.hasPersistence() {
 		b, err := dv.Serialize()
 		if err == nil {
-			lsmBytes = b
+			encodedValue = b
 		} else {
 			serErr = err
 		}
@@ -82,19 +79,15 @@ func (db *Database) hSetLocked(key, field, value string) (int64, error) {
 	sh.lock.Unlock()
 
 	if serErr != nil {
-		db.recordLSMError(serErr)
-		if db.persistenceWriteMode() == "weak" {
-			logger.Error("Failed to serialize value for key %s: %v", stableKey, serErr)
-		} else {
-			return 0, serErr
-		}
+		db.recordPersistenceError(serErr)
+		return 0, serErr
 	}
 
 	if memDelta != 0 {
 		db.updateMemoryUsage(memDelta)
 	}
-	if lsmBytes != nil {
-		if err := db.persistencePut(stableKey, lsmBytes); err != nil {
+	if encodedValue != nil {
+		if err := db.persistencePut(stableKey, encodedValue); err != nil {
 			return 0, err
 		}
 	}
@@ -109,9 +102,7 @@ func (db *Database) hMSetLocked(key string, fields []string, values []string) er
 	if len(fields) == 0 {
 		return nil
 	}
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return err
-	}
+	db.getLiveValue(key)
 	if !db.evictIfNeeded() {
 		return fmt.Errorf("OOM command not allowed when used memory (%d) > 'maxmemory' (%d)", db.usedMemory, db.maxMemory)
 	}
@@ -121,7 +112,7 @@ func (db *Database) hMSetLocked(key string, fields []string, values []string) er
 
 	var memDelta int64
 	var stableKey string
-	var lsmBytes []byte
+	var encodedValue []byte
 	var serErr error
 
 	sh.lock.Lock()
@@ -166,7 +157,7 @@ func (db *Database) hMSetLocked(key string, fields []string, values []string) er
 	if db.hasPersistence() {
 		b, err := dv.Serialize()
 		if err == nil {
-			lsmBytes = b
+			encodedValue = b
 		} else {
 			serErr = err
 		}
@@ -174,19 +165,15 @@ func (db *Database) hMSetLocked(key string, fields []string, values []string) er
 	sh.lock.Unlock()
 
 	if serErr != nil {
-		db.recordLSMError(serErr)
-		if db.persistenceWriteMode() == "weak" {
-			logger.Error("Failed to serialize value for key %s: %v", stableKey, serErr)
-		} else {
-			return serErr
-		}
+		db.recordPersistenceError(serErr)
+		return serErr
 	}
 
 	if memDelta != 0 {
 		db.updateMemoryUsage(memDelta)
 	}
-	if lsmBytes != nil {
-		if err := db.persistencePut(stableKey, lsmBytes); err != nil {
+	if encodedValue != nil {
+		if err := db.persistencePut(stableKey, encodedValue); err != nil {
 			return err
 		}
 	}
@@ -195,9 +182,7 @@ func (db *Database) hMSetLocked(key string, fields []string, values []string) er
 }
 
 func (db *Database) hGetLocked(key, field string) (string, bool, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return "", false, err
-	}
+	db.getLiveValue(key)
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
@@ -223,9 +208,7 @@ func (db *Database) hGetLocked(key, field string) (string, bool, error) {
 
 func (db *Database) hMGetLocked(key string, fields []string) ([]string, error) {
 	out := make([]string, len(fields))
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return nil, err
-	}
+	db.getLiveValue(key)
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
@@ -254,9 +237,7 @@ func (db *Database) hMGetLocked(key string, fields []string) ([]string, error) {
 func (db *Database) hMGetWithExistsLocked(key string, fields []string) ([]string, []bool, error) {
 	out := make([]string, len(fields))
 	ok := make([]bool, len(fields))
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return nil, nil, err
-	}
+	db.getLiveValue(key)
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
@@ -289,16 +270,14 @@ func (db *Database) hDelLocked(key string, fields []string) (int64, error) {
 	if len(fields) == 0 {
 		return 0, nil
 	}
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return 0, err
-	}
+	db.getLiveValue(key)
 
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
 	var memDelta int64
 	var deleted int64
-	var lsmBytes []byte
+	var encodedValue []byte
 	var deleteKey bool
 	var serErr error
 
@@ -335,7 +314,7 @@ func (db *Database) hDelLocked(key string, fields []string) (int64, error) {
 		if db.hasPersistence() {
 			b, err := dv.Serialize()
 			if err == nil {
-				lsmBytes = b
+				encodedValue = b
 			} else {
 				serErr = err
 			}
@@ -344,12 +323,8 @@ func (db *Database) hDelLocked(key string, fields []string) (int64, error) {
 	sh.lock.Unlock()
 
 	if serErr != nil {
-		db.recordLSMError(serErr)
-		if db.persistenceWriteMode() == "weak" {
-			logger.Error("Failed to serialize value for key %s: %v", key, serErr)
-		} else {
-			return 0, serErr
-		}
+		db.recordPersistenceError(serErr)
+		return 0, serErr
 	}
 
 	if memDelta != 0 {
@@ -359,8 +334,8 @@ func (db *Database) hDelLocked(key string, fields []string) (int64, error) {
 		if err := db.persistenceDelete(key); err != nil {
 			return 0, err
 		}
-	} else if lsmBytes != nil {
-		if err := db.persistencePut(key, lsmBytes); err != nil {
+	} else if encodedValue != nil {
+		if err := db.persistencePut(key, encodedValue); err != nil {
 			return 0, err
 		}
 	}
@@ -371,9 +346,7 @@ func (db *Database) hDelLocked(key string, fields []string) (int64, error) {
 }
 
 func (db *Database) hLenLocked(key string) (int64, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return 0, err
-	}
+	db.getLiveValue(key)
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
@@ -399,9 +372,7 @@ func (db *Database) hExistsLocked(key, field string) (bool, error) {
 }
 
 func (db *Database) hSetNXLocked(key, field, value string) (int64, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return 0, err
-	}
+	db.getLiveValue(key)
 
 	exists, err := db.hExistsLocked(key, field)
 	if err != nil {
@@ -430,9 +401,7 @@ type hashEntry struct {
 }
 
 func (db *Database) sortedHashEntries(key string) ([]hashEntry, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return nil, err
-	}
+	db.getLiveValue(key)
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
@@ -586,9 +555,7 @@ func (db *Database) hRandFieldsLocked(key string, count int, withValues bool) ([
 }
 
 func (db *Database) hIncrByLocked(key, field string, delta int64) (int64, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return 0, err
-	}
+	db.getLiveValue(key)
 	if !db.evictIfNeeded() {
 		return 0, fmt.Errorf("OOM command not allowed when used memory (%d) > 'maxmemory' (%d)", db.usedMemory, db.maxMemory)
 	}
@@ -598,7 +565,7 @@ func (db *Database) hIncrByLocked(key, field string, delta int64) (int64, error)
 
 	var memDelta int64
 	var stableKey string
-	var lsmBytes []byte
+	var encodedValue []byte
 	var out int64
 	var serErr error
 
@@ -653,7 +620,7 @@ func (db *Database) hIncrByLocked(key, field string, delta int64) (int64, error)
 	if db.hasPersistence() {
 		b, err := dv.Serialize()
 		if err == nil {
-			lsmBytes = b
+			encodedValue = b
 		} else {
 			serErr = err
 		}
@@ -661,19 +628,15 @@ func (db *Database) hIncrByLocked(key, field string, delta int64) (int64, error)
 	sh.lock.Unlock()
 
 	if serErr != nil {
-		db.recordLSMError(serErr)
-		if db.persistenceWriteMode() == "weak" {
-			logger.Error("Failed to serialize value for key %s: %v", stableKey, serErr)
-		} else {
-			return 0, serErr
-		}
+		db.recordPersistenceError(serErr)
+		return 0, serErr
 	}
 
 	if memDelta != 0 {
 		db.updateMemoryUsage(memDelta)
 	}
-	if lsmBytes != nil {
-		if err := db.persistencePut(stableKey, lsmBytes); err != nil {
+	if encodedValue != nil {
+		if err := db.persistencePut(stableKey, encodedValue); err != nil {
 			return 0, err
 		}
 	}
@@ -682,9 +645,7 @@ func (db *Database) hIncrByLocked(key, field string, delta int64) (int64, error)
 }
 
 func (db *Database) hIncrByFloatLocked(key, field string, delta float64) (float64, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return 0, err
-	}
+	db.getLiveValue(key)
 	if !db.evictIfNeeded() {
 		return 0, fmt.Errorf("OOM command not allowed when used memory (%d) > 'maxmemory' (%d)", db.usedMemory, db.maxMemory)
 	}
@@ -694,7 +655,7 @@ func (db *Database) hIncrByFloatLocked(key, field string, delta float64) (float6
 
 	var memDelta int64
 	var stableKey string
-	var lsmBytes []byte
+	var encodedValue []byte
 	var out float64
 	var serErr error
 
@@ -749,7 +710,7 @@ func (db *Database) hIncrByFloatLocked(key, field string, delta float64) (float6
 	if db.hasPersistence() {
 		b, err := dv.Serialize()
 		if err == nil {
-			lsmBytes = b
+			encodedValue = b
 		} else {
 			serErr = err
 		}
@@ -757,19 +718,15 @@ func (db *Database) hIncrByFloatLocked(key, field string, delta float64) (float6
 	sh.lock.Unlock()
 
 	if serErr != nil {
-		db.recordLSMError(serErr)
-		if db.persistenceWriteMode() == "weak" {
-			logger.Error("Failed to serialize value for key %s: %v", stableKey, serErr)
-		} else {
-			return 0, serErr
-		}
+		db.recordPersistenceError(serErr)
+		return 0, serErr
 	}
 
 	if memDelta != 0 {
 		db.updateMemoryUsage(memDelta)
 	}
-	if lsmBytes != nil {
-		if err := db.persistencePut(stableKey, lsmBytes); err != nil {
+	if encodedValue != nil {
+		if err := db.persistencePut(stableKey, encodedValue); err != nil {
 			return 0, err
 		}
 	}

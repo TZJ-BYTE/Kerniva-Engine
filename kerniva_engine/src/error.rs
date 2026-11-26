@@ -5,8 +5,6 @@ use std::io;
 pub enum EngineError {
     Io(io::Error),
     Corruption(String),
-    InvalidOptions(String),
-    SegmentNotFound(u64),
     Locked(String),
     InvalidInput(String),
 }
@@ -16,8 +14,6 @@ impl Display for EngineError {
         match self {
             Self::Io(err) => write!(f, "io error: {err}"),
             Self::Corruption(msg) => write!(f, "corruption: {msg}"),
-            Self::InvalidOptions(msg) => write!(f, "invalid options: {msg}"),
-            Self::SegmentNotFound(id) => write!(f, "segment not found: {id}"),
             Self::Locked(path) => write!(f, "data directory is already locked: {path}"),
             Self::InvalidInput(msg) => write!(f, "invalid input: {msg}"),
         }

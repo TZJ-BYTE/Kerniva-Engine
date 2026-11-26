@@ -76,6 +76,11 @@ func (m *goPersistenceMode) checkStartup(useSnapshot bool, dbCount int) error {
 	if err := m.readState(); err != nil {
 		return err
 	}
+	if m.state == "" {
+		if err := m.checkRetiredStorage(); err != nil {
+			return err
+		}
+	}
 	if m.useWAL {
 		if m.state == goModeSnapshot || m.state == goModeImport {
 			m.needsImport = true

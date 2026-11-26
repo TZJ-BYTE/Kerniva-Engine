@@ -33,7 +33,7 @@ func (m *goPersistenceMode) importSnapshot(dbs []*Database) (err error) {
 	for _, db := range dbs {
 		// Existing values have been superseded by the authoritative snapshot.
 		// The WAL reader still validates each segment and recovers its offset.
-		if err := db.openGoLog(db.config.Options, nil); err != nil {
+		if err := db.openGoLog(nil); err != nil {
 			return fmt.Errorf("open WAL for snapshot database %d: %w", db.id, err)
 		}
 		if m.generation == 0 && db.goLog.Stats().LastSequence != 0 {

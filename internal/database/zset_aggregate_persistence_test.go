@@ -7,14 +7,11 @@ import (
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
 )
 
-func TestLazyLoadZSetAggregateCommandsAfterRestart(t *testing.T) {
+func TestRecoveredZSetAggregateCommandsAfterRestart(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &DatabaseConfig{
-		Type:              Persistent,
-		DataDir:           dir,
-		Options:           DefaultEngineOptions(),
-		ColdStartStrategy: "lazy_load",
-		WriteMode:         "strong",
+		Type:    Persistent,
+		DataDir: dir,
 	}
 
 	db1, err := NewDatabaseWithConfig(0, cfg)
@@ -53,7 +50,7 @@ func TestLazyLoadZSetAggregateCommandsAfterRestart(t *testing.T) {
 
 	unionMembers, err := db2.ZUnion([]string{"z1", "z2"}, []float64{1, 1}, "SUM")
 	if err != nil {
-		t.Fatalf("lazy zunion: %v", err)
+		t.Fatalf("recovered zunion: %v", err)
 	}
 	assertZSetMembers(t, unionMembers, []datastruct.ZSetMember{
 		{Member: "a", Score: 1},
@@ -64,7 +61,7 @@ func TestLazyLoadZSetAggregateCommandsAfterRestart(t *testing.T) {
 
 	interMembers, err := db2.ZInter([]string{"z1", "z2", "z3"}, []float64{1, 2, 3}, "MAX")
 	if err != nil {
-		t.Fatalf("lazy zinter: %v", err)
+		t.Fatalf("recovered zinter: %v", err)
 	}
 	assertZSetMembers(t, interMembers, []datastruct.ZSetMember{
 		{Member: "b", Score: 8},
@@ -73,20 +70,20 @@ func TestLazyLoadZSetAggregateCommandsAfterRestart(t *testing.T) {
 
 	diffMembers, err := db2.ZDiff([]string{"z1", "z2"})
 	if err != nil {
-		t.Fatalf("lazy zdiff: %v", err)
+		t.Fatalf("recovered zdiff: %v", err)
 	}
 	assertZSetMembers(t, diffMembers, []datastruct.ZSetMember{
 		{Member: "a", Score: 1},
 	})
 
 	if n, err := db2.ZUnionStore("zu:dst", []string{"z1", "z2"}, []float64{2, 1}, "MIN"); err != nil || n != 4 {
-		t.Fatalf("lazy zunionstore: n=%d err=%v", n, err)
+		t.Fatalf("recovered zunionstore: n=%d err=%v", n, err)
 	}
 	if n, err := db2.ZInterStore("zi:dst", []string{"z1", "z2"}, []float64{2, 1}, "MIN"); err != nil || n != 2 {
-		t.Fatalf("lazy zinterstore: n=%d err=%v", n, err)
+		t.Fatalf("recovered zinterstore: n=%d err=%v", n, err)
 	}
 	if n, err := db2.ZDiffStore("zd:dst", []string{"z1", "z2"}); err != nil || n != 1 {
-		t.Fatalf("lazy zdiffstore: n=%d err=%v", n, err)
+		t.Fatalf("recovered zdiffstore: n=%d err=%v", n, err)
 	}
 	if err := db2.Close(); err != nil {
 		t.Fatalf("close db2: %v", err)

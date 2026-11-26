@@ -20,7 +20,7 @@ func requireGroupState(t *testing.T, db *Database, lastID string, pending int) *
 }
 
 func TestReadGroupHistoryUsesCurrentConsumerPending(t *testing.T) {
-	db, cfg := coldStreamDatabase(t)
+	db, cfg := persistentStreamDatabase(t)
 	if _, err := db.XAdd("stream", "1002-0", []string{"field", "third"}, -1, false); err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func TestReadGroupHistoryUsesCurrentConsumerPending(t *testing.T) {
 }
 
 func TestReadGroupDeletedPendingPayloadIsNil(t *testing.T) {
-	db, cfg := coldStreamDatabase(t)
+	db, cfg := persistentStreamDatabase(t)
 	if count, err := db.XDel("stream", []string{"1000-0"}); err != nil || count != 1 {
 		t.Fatalf("delete pending payload = %d, %v", count, err)
 	}
@@ -75,7 +75,7 @@ func TestReadGroupDeletedPendingPayloadIsNil(t *testing.T) {
 }
 
 func TestGroupSetIDValidatesBeforeMutationAndResolvesDollar(t *testing.T) {
-	db, _ := coldStreamDatabase(t)
+	db, _ := persistentStreamDatabase(t)
 	before := watchKeyForTest(t, db, "stream")
 	for _, id := range []string{"", ">", "garbage", "1-2-3", "1-*", "18446744073709551616-0"} {
 		if err := db.XGroupSetID("stream", "group", id); err == nil {
@@ -106,7 +106,7 @@ func TestGroupSetIDValidatesBeforeMutationAndResolvesDollar(t *testing.T) {
 }
 
 func TestReadGroupResetUpdatesExistingPendingOwner(t *testing.T) {
-	db, _ := coldStreamDatabase(t)
+	db, _ := persistentStreamDatabase(t)
 	if err := db.XGroupSetID("stream", "group", "0"); err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +124,7 @@ func TestReadGroupResetUpdatesExistingPendingOwner(t *testing.T) {
 }
 
 func TestReadGroupDeduplicatesLegacyPersistedPending(t *testing.T) {
-	db, cfg := coldStreamDatabase(t)
+	db, cfg := persistentStreamDatabase(t)
 	value, _ := db.Get("stream")
 	group := value.Value.(*datastruct.Stream).FindGroup("group")
 	duplicate := group.Pel[0]

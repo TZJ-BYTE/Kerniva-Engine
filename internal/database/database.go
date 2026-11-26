@@ -14,7 +14,6 @@ import (
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
 	"github.com/TZJ-BYTE/Kerniva/internal/golog"
 	"github.com/TZJ-BYTE/Kerniva/internal/rustengine"
-	"github.com/TZJ-BYTE/Kerniva/pkg/logger"
 )
 
 func init() {
@@ -27,7 +26,7 @@ type DatabaseType int
 const (
 	// MemoryOnly 纯内存模式（默认）
 	MemoryOnly DatabaseType = iota
-	// Persistent 使用 Kerniva Engine 的持久化模式
+	// Persistent 使用 Go 写前日志
 	Persistent
 )
 
@@ -40,27 +39,12 @@ const (
 type DatabaseConfig struct {
 	Type              DatabaseType
 	DataDir           string
-	Options           *EngineOptions
-	ColdStartStrategy string
-	StorageBackend    string
+	GoLogSegmentBytes uint64
 	GoLogSegmentAge   time.Duration
 	GoLogGroupMax     int
-	WriteMode         string
 	Durability        string
 	MaxMemory         int64
 	MaxMemoryPolicy   string
-}
-
-type EngineOptions struct {
-	SegmentSizeBytes   uint64
-	CheckpointAfterOps uint64
-}
-
-func DefaultEngineOptions() *EngineOptions {
-	return &EngineOptions{
-		SegmentSizeBytes:   4 << 20,
-		CheckpointAfterOps: 1024,
-	}
 }
 
 // shard 分段结构
@@ -85,14 +69,12 @@ type Database struct {
 	versions            [ShardCount]keyVersionShard
 	modEpoch            atomic.Uint64
 
-	// Kerniva Engine（可选）
-	rustEngine    *rustengine.Engine
-	goLog         *golog.Writer
-	writeBatch    func([]rustengine.WriteOp) error
-	config        *DatabaseConfig
-	keyHeat       *KeyTopK
-	lsmLastError  atomic.Value
-	lsmDeleteStop atomic.Value
+	// Go 写前日志（可选）
+	goLog                *golog.Writer
+	writeBatch           func([]rustengine.WriteOp) error
+	config               *DatabaseConfig
+	keyHeat              *KeyTopK
+	persistenceLastError atomic.Value
 
 	// 内存管理
 	usedMemory     int64 // 当前使用内存（字节），原子操作
@@ -113,11 +95,7 @@ type Database struct {
 
 // DefaultDatabaseConfig 返回默认配置
 func DefaultDatabaseConfig() *DatabaseConfig {
-	return &DatabaseConfig{
-		Type:              MemoryOnly,
-		DataDir:           "",
-		ColdStartStrategy: "no_load",
-	}
+	return &DatabaseConfig{Type: MemoryOnly}
 }
 
 // NewDatabase 创建新数据库（使用默认配置，纯内存）
@@ -142,49 +120,12 @@ func NewDatabaseWithConfig(id int, dbConfig *DatabaseConfig) (*Database, error) 
 	}
 	db := newResidentDatabase(id, dbConfig)
 
-	// 如果启用持久化，则初始化 Kerniva Engine
 	if dbConfig.Type == Persistent {
 		if dbConfig.DataDir == "" {
 			return nil, fmt.Errorf("data directory is required for persistence mode")
 		}
-
-		options := dbConfig.Options
-		if options == nil {
-			options = DefaultEngineOptions()
-		}
-
-		if dbConfig.StorageBackend == config.StorageGoLog {
-			if err := db.openGoLog(options, db.restoreGoLogEntry); err != nil {
-				return nil, err
-			}
-			return db, nil
-		}
-
-		var err error
-		db.rustEngine, err = rustengine.Open(rustengine.Options{
-			DataDir:            dbConfig.DataDir,
-			SegmentSizeBytes:   options.SegmentSizeBytes,
-			CheckpointAfterOps: options.CheckpointAfterOps,
-			SyncPolicy:         rustSyncPolicy(dbConfig.Durability),
-		})
-		if err != nil {
-			return nil, fmt.Errorf("failed to open Rust engine: %v", err)
-		}
-		db.writeBatch = db.rustEngine.WriteBatch
-
-		strategy := strings.ToLower(strings.TrimSpace(dbConfig.ColdStartStrategy))
-		switch strategy {
-		case "load_all":
-			// 全量加载到内存
-			if err := db.loadAllFromPersistence(); err != nil {
-				_ = db.rustEngine.Close()
-				return nil, fmt.Errorf("load persisted data: %w", err)
-			}
-		case "lazy_load":
-			logger.Info("Persistence lazy load enabled, will fallback on read")
-		case "no_load", "":
-		default:
-			logger.Info("Persistence cold start: no data loading")
+		if err := db.openGoLog(db.restoreGoLogEntry); err != nil {
+			return nil, err
 		}
 	}
 
@@ -228,9 +169,6 @@ func (db *Database) StartExpireCleaner() {
 				db.expireScanned.Add(uint64(scanned))
 				db.expireExpired.Add(uint64(expired))
 				db.expireDurationNanos.Add(uint64(time.Since(start).Nanoseconds()))
-				if db.expireRuns.Load()%50 == 0 {
-					db.runMaintenance()
-				}
 			case <-ch:
 				return
 			}
@@ -322,13 +260,6 @@ func (db *Database) updateMemoryUsage(delta int64) {
 	atomic.AddInt64(&db.usedMemory, delta)
 }
 
-func (db *Database) persistenceWriteMode() string {
-	if db == nil || db.config == nil || db.config.WriteMode == "" {
-		return "strong"
-	}
-	return strings.ToLower(db.config.WriteMode)
-}
-
 func (db *Database) persistenceDurability() string {
 	if db == nil || db.config == nil || db.config.Durability == "" {
 		return "sync"
@@ -336,18 +267,15 @@ func (db *Database) persistenceDurability() string {
 	return strings.ToLower(db.config.Durability)
 }
 
-func (db *Database) recordLSMError(err error) {
+func (db *Database) recordPersistenceError(err error) {
 	if err == nil {
 		return
 	}
-	db.lsmLastError.Store(err.Error())
+	db.persistenceLastError.Store(err.Error())
 }
 
 // evictIfNeeded 检查内存是否超限并尝试淘汰
 func (db *Database) evictIfNeeded() bool {
-	if db.rustEngine != nil {
-		return true
-	}
 	if db.evictionPolicy == "noeviction" {
 		// 如果策略是不淘汰，检查是否超限
 		return atomic.LoadInt64(&db.usedMemory) <= db.maxMemory
@@ -444,12 +372,7 @@ func (db *Database) evictOneKey() bool {
 
 // Get 获取键值
 func (db *Database) getLocked(key string) (*datastruct.DataValue, bool) {
-	value, exists, err := db.getLiveValue(key)
-	if err != nil {
-		db.recordLSMError(err)
-		logger.Warn("Failed to read key %s from persistence: %v", key, err)
-		return nil, false
-	}
+	value, exists := db.getLiveValue(key)
 	if exists && db.keyHeat != nil {
 		db.keyHeat.Add(key)
 	}
@@ -489,12 +412,8 @@ func (db *Database) setLocked(key string, value *datastruct.DataValue) error {
 	if db.hasPersistence() {
 		dataBytes, err := value.Serialize()
 		if err != nil {
-			db.recordLSMError(err)
-			if db.persistenceWriteMode() == "weak" {
-				logger.Error("Failed to serialize value for key %s: %v", key, err)
-			} else {
-				return err
-			}
+			db.recordPersistenceError(err)
+			return err
 		} else {
 			if err := db.persistencePut(key, dataBytes); err != nil {
 				return err
@@ -525,11 +444,7 @@ func (db *Database) setBytesLocked(key []byte, value *datastruct.DataValue) erro
 }
 
 func (db *Database) deleteWithErrorLocked(key string) (bool, error) {
-	_, exists, err := db.getLiveValue(key)
-	if err != nil {
-		db.recordLSMError(err)
-		return false, err
-	}
+	_, exists := db.getLiveValue(key)
 
 	shard := db.getShard(key)
 	shard.lock.Lock()
@@ -560,19 +475,13 @@ func (db *Database) deleteBytesLocked(key []byte) bool {
 
 // Exists 检查键是否存在
 func (db *Database) existsLocked(key string) bool {
-	_, exists, err := db.getLiveValue(key)
-	if err != nil {
-		db.recordLSMError(err)
-		logger.Warn("Failed to read key %s from persistence: %v", key, err)
-		return false
-	}
+	_, exists := db.getLiveValue(key)
 	return exists
 }
 
 // Keys 返回所有键
 func (db *Database) keysLocked() []string {
 	keys := make([]string, 0)
-	seen := make(map[string]struct{})
 
 	for i := 0; i < ShardCount; i++ {
 		shard := &db.shards[i]
@@ -580,59 +489,28 @@ func (db *Database) keysLocked() []string {
 		for key, value := range shard.data {
 			if value != nil && !value.IsExpired() {
 				keys = append(keys, key)
-				seen[key] = struct{}{}
 			}
 		}
 		shard.lock.RUnlock()
 	}
 
-	if db.rustEngine != nil {
-		persisted, err := db.scanPersistedValues()
-		if err != nil {
-			db.recordLSMError(err)
-			logger.Warn("Failed to list keys from persistence: %v", err)
-			return keys
-		}
-		for key := range persisted {
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			keys = append(keys, key)
-		}
-	}
 	return keys
 }
 
 // Size 返回数据库大小
 func (db *Database) sizeLocked() int {
 	count := 0
-	seen := make(map[string]struct{})
 	for i := 0; i < ShardCount; i++ {
 		shard := &db.shards[i]
 		shard.lock.RLock()
-		for key, value := range shard.data {
+		for _, value := range shard.data {
 			if value != nil && !value.IsExpired() {
 				count++
-				seen[key] = struct{}{}
 			}
 		}
 		shard.lock.RUnlock()
 	}
 
-	if db.rustEngine != nil {
-		persisted, err := db.scanPersistedValues()
-		if err != nil {
-			db.recordLSMError(err)
-			logger.Warn("Failed to count keys from persistence: %v", err)
-			return count
-		}
-		for key := range persisted {
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			count++
-		}
-	}
 	return count
 }
 
@@ -696,10 +574,7 @@ func (db *Database) GetStats() map[string]interface{} {
 	stats := make(map[string]interface{})
 
 	stats["db_id"] = db.id
-	stats["storage_backend"] = config.StorageLegacy
-	if db.config.StorageBackend == config.StorageGoLog {
-		stats["storage_backend"] = config.StorageGoLog
-	}
+	stats["storage_backend"] = config.StorageGoLog
 	keyCount := 0
 	for i := 0; i < ShardCount; i++ {
 		shard := &db.shards[i]
@@ -716,16 +591,16 @@ func (db *Database) GetStats() map[string]interface{} {
 	stats["expire_scanned"] = db.expireScanned.Load()
 	stats["expire_expired"] = db.expireExpired.Load()
 	stats["expire_duration_ms"] = float64(db.expireDurationNanos.Load()) / 1e6
-	stats["persistence_write_mode"] = db.persistenceWriteMode()
+	stats["persistence_write_mode"] = "strong"
 	stats["persistence_durability"] = db.persistenceDurability()
-	if v := db.lsmLastError.Load(); v != nil {
+	if v := db.persistenceLastError.Load(); v != nil {
 		stats["persistence_last_error"] = v.(string)
 	} else {
 		stats["persistence_last_error"] = ""
 	}
 
 	if db.hasPersistence() {
-		stats["mode"] = db.persistenceMode()
+		stats["mode"] = "GoLog"
 		stats["persistence_enabled"] = true
 		stats["persistence"] = db.persistenceStats()
 	} else {

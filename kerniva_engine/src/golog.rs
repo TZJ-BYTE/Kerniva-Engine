@@ -6,9 +6,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::checkpoint::{atomic_replace, sync_directory};
-use crate::directory_lock::{DirectoryLock, acquire_named};
+use crate::directory_lock::{DirectoryLock, acquire};
 use crate::error::{EngineError, Result};
+use crate::filesystem::{atomic_replace, sync_directory};
 use format::{State, corrupt, next_sequence, read_snapshot, replay_log, write_snapshot};
 
 pub(crate) use delta::{Delta, GoLogRange, MAX_DELTA_RANGES};
@@ -68,7 +68,7 @@ pub struct Maintainer {
     root: PathBuf,
     options: MaintenanceOptions,
     retain_covered_segments: usize,
-    _lease: std::sync::Arc<DirectoryLock>,
+    _lease: DirectoryLock,
 }
 
 impl Maintainer {
@@ -92,7 +92,7 @@ impl Maintainer {
                 "Go-log root must be a directory".into(),
             ));
         }
-        let lease = acquire_named(&root, MAINTENANCE_LOCK)?;
+        let lease = acquire(&root, MAINTENANCE_LOCK)?;
         Ok(Self {
             root,
             options,

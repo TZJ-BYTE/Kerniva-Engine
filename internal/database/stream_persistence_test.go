@@ -2,14 +2,11 @@ package database
 
 import "testing"
 
-func TestLazyLoadStreamCommandsAfterRestart(t *testing.T) {
+func TestRecoveredStreamCommandsAfterRestart(t *testing.T) {
 	dir := t.TempDir()
 	cfg := &DatabaseConfig{
-		Type:              Persistent,
-		DataDir:           dir,
-		Options:           DefaultEngineOptions(),
-		ColdStartStrategy: "lazy_load",
-		WriteMode:         "strong",
+		Type:    Persistent,
+		DataDir: dir,
 	}
 
 	db1, err := NewDatabaseWithConfig(0, cfg)

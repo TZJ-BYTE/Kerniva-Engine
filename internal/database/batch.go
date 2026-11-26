@@ -7,7 +7,6 @@ import (
 
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
 	"github.com/TZJ-BYTE/Kerniva/internal/protocol"
-	"github.com/TZJ-BYTE/Kerniva/pkg/logger"
 )
 
 type shardKV struct {
@@ -16,7 +15,7 @@ type shardKV struct {
 	val []byte
 }
 
-type lsmPut struct {
+type encodedPut struct {
 	key   string
 	bytes []byte
 }
@@ -48,7 +47,7 @@ func (db *Database) mSetStringBytesLocked(args [][]byte) error {
 			continue
 		}
 		shard := &db.shards[si]
-		var puts []lsmPut
+		var puts []encodedPut
 		shard.lock.Lock()
 		if shard.data == nil {
 			shard.data = make(map[string]*datastruct.DataValue)
@@ -101,15 +100,11 @@ func (db *Database) mSetStringBytesLocked(args [][]byte) error {
 			if db.hasPersistence() {
 				dataBytes, err := dv.Serialize()
 				if err == nil {
-					puts = append(puts, lsmPut{key: k, bytes: dataBytes})
+					puts = append(puts, encodedPut{key: k, bytes: dataBytes})
 				} else {
-					db.recordLSMError(err)
-					if db.persistenceWriteMode() == "weak" {
-						logger.Error("Failed to serialize value for key %s: %v", k, err)
-					} else {
-						shard.lock.Unlock()
-						return err
-					}
+					db.recordPersistenceError(err)
+					shard.lock.Unlock()
+					return err
 				}
 			}
 		}
@@ -139,10 +134,7 @@ func (db *Database) mGetStringsLocked(keys [][]byte) []string {
 	groups := make([][]shardKV, ShardCount)
 	for i, kb := range keys {
 		k := bytesToString(kb)
-		if _, _, err := db.getLiveValue(k); err != nil {
-			db.recordLSMError(err)
-			continue
-		}
+		db.getLiveValue(k)
 		si := getShardIndex(k)
 		groups[si] = append(groups[si], shardKV{idx: i, key: k})
 	}
@@ -189,10 +181,7 @@ func (db *Database) mGetStringCopiesLocked(keys [][]byte) ([]string, []bool, err
 
 	for i, kb := range keys {
 		k := bytesToString(kb)
-		dv, exists, err := db.getLiveValue(k)
-		if err != nil {
-			return nil, nil, err
-		}
+		dv, exists := db.getLiveValue(k)
 		if !exists || dv == nil {
 			continue
 		}

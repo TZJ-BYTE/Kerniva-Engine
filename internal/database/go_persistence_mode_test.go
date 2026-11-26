@@ -239,8 +239,8 @@ func TestManagerFreshGoSnapshotImportsWALAfterInterruption(t *testing.T) {
 		t.Fatal(err)
 	}
 	partial, err := NewDatabaseWithConfig(0, &DatabaseConfig{
-		Type: Persistent, StorageBackend: config.StorageGoLog,
-		DataDir: filepath.Join(mode.logDir, "db_0"), ColdStartStrategy: "load_all",
+		Type:    Persistent,
+		DataDir: filepath.Join(mode.logDir, "db_0"),
 	})
 	if err != nil {
 		t.Fatal(err)

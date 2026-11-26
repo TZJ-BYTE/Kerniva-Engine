@@ -11,12 +11,8 @@ import (
 )
 
 func (db *Database) getExpireTimeLocked(key string) (int64, bool) {
-	dv, exists, err := db.getLiveValue(key)
-	if err != nil || !exists || dv == nil {
-		if err != nil {
-			db.recordLSMError(err)
-			logger.Warn("Failed to read TTL for key %s: %v", key, err)
-		}
+	dv, exists := db.getLiveValue(key)
+	if !exists || dv == nil {
 		return 0, false
 	}
 	return dv.ExpireTime, true
@@ -34,12 +30,8 @@ func (db *Database) renameLocked(oldKey, newKey string, nx bool) (bool, error) {
 		return true, nil
 	}
 
-	if _, _, err := db.getLiveValue(oldKey); err != nil {
-		return false, err
-	}
-	if _, _, err := db.getLiveValue(newKey); err != nil {
-		return false, err
-	}
+	db.getLiveValue(oldKey)
+	db.getLiveValue(newKey)
 
 	oldIdx := getShardIndex(oldKey)
 	newIdx := getShardIndex(newKey)
@@ -55,7 +47,7 @@ func (db *Database) renameLocked(oldKey, newKey string, nx bool) (bool, error) {
 	}
 
 	var memDelta int64
-	var lsmBytes []byte
+	var encodedValue []byte
 	var doPut bool
 	var doDeleteOld bool
 	var stableNewKey string
@@ -115,7 +107,7 @@ func (db *Database) renameLocked(oldKey, newKey string, nx bool) (bool, error) {
 	if db.hasPersistence() {
 		b, err := oldVal.Serialize()
 		if err == nil {
-			lsmBytes = b
+			encodedValue = b
 			doPut = true
 			doDeleteOld = true
 		} else {
@@ -132,12 +124,8 @@ func (db *Database) renameLocked(oldKey, newKey string, nx bool) (bool, error) {
 		db.updateMemoryUsage(memDelta)
 	}
 	if serErr != nil {
-		db.recordLSMError(serErr)
-		if db.persistenceWriteMode() == "weak" {
-			logger.Error("Failed to serialize value for key %s: %v", oldKey, serErr)
-		} else {
-			return false, serErr
-		}
+		db.recordPersistenceError(serErr)
+		return false, serErr
 	}
 	if doDeleteOld {
 		if err := db.persistenceDelete(oldKey); err != nil {
@@ -145,7 +133,7 @@ func (db *Database) renameLocked(oldKey, newKey string, nx bool) (bool, error) {
 		}
 	}
 	if doPut {
-		if err := db.persistencePut(stableNewKey, lsmBytes); err != nil {
+		if err := db.persistencePut(stableNewKey, encodedValue); err != nil {
 			return false, err
 		}
 	}
@@ -157,7 +145,7 @@ func (db *Database) renameLocked(oldKey, newKey string, nx bool) (bool, error) {
 func (db *Database) expireLocked(key string, milliseconds int64) bool {
 	ok, err := db.expireAt(key, time.Now().UnixMilli()+milliseconds)
 	if err != nil {
-		db.recordLSMError(err)
+		db.recordPersistenceError(err)
 		logger.Warn("Failed to set expire for key %s: %v", key, err)
 		return false
 	}
@@ -177,9 +165,7 @@ func (db *Database) pExpireAtWithOptionLocked(key string, expireAtMs int64, opti
 }
 
 func (db *Database) persistLocked(key string) (bool, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return false, err
-	}
+	db.getLiveValue(key)
 
 	sh := db.getShard(key)
 	sh.lock.Lock()
@@ -197,22 +183,18 @@ func (db *Database) persistLocked(key string) (bool, error) {
 	dv.LastAccessedAt = time.Now().UnixMilli()
 
 	var serErr error
-	var lsmBytes []byte
+	var encodedValue []byte
 	if db.hasPersistence() {
-		lsmBytes, serErr = dv.Serialize()
+		encodedValue, serErr = dv.Serialize()
 	}
 	sh.lock.Unlock()
 
 	if serErr != nil {
-		db.recordLSMError(serErr)
-		if db.persistenceWriteMode() == "weak" {
-			logger.Error("Failed to serialize value for key %s: %v", key, serErr)
-			return true, nil
-		}
+		db.recordPersistenceError(serErr)
 		return true, serErr
 	}
-	if lsmBytes != nil {
-		if err := db.persistencePut(key, lsmBytes); err != nil {
+	if encodedValue != nil {
+		if err := db.persistencePut(key, encodedValue); err != nil {
 			return true, err
 		}
 	}
@@ -221,12 +203,8 @@ func (db *Database) persistLocked(key string) (bool, error) {
 }
 
 func (db *Database) typeOfLocked(key string) string {
-	dv, exists, err := db.getLiveValue(key)
-	if err != nil || !exists {
-		if err != nil {
-			db.recordLSMError(err)
-			logger.Warn("Failed to detect type for key %s: %v", key, err)
-		}
+	dv, exists := db.getLiveValue(key)
+	if !exists {
 		return "none"
 	}
 	return dataTypeName(dv)
@@ -236,9 +214,7 @@ func (db *Database) expireAt(key string, expireAtMs int64) (bool, error) {
 	if expireAtMs <= time.Now().UnixMilli() {
 		return db.deleteWithErrorLocked(key)
 	}
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return false, err
-	}
+	db.getLiveValue(key)
 
 	sh := db.getShard(key)
 	sh.lock.Lock()
@@ -252,22 +228,18 @@ func (db *Database) expireAt(key string, expireAtMs int64) (bool, error) {
 	dv.LastAccessedAt = time.Now().UnixMilli()
 
 	var serErr error
-	var lsmBytes []byte
+	var encodedValue []byte
 	if db.hasPersistence() {
-		lsmBytes, serErr = dv.Serialize()
+		encodedValue, serErr = dv.Serialize()
 	}
 	sh.lock.Unlock()
 
 	if serErr != nil {
-		db.recordLSMError(serErr)
-		if db.persistenceWriteMode() == "weak" {
-			logger.Error("Failed to serialize value for key %s: %v", key, serErr)
-			return true, nil
-		}
+		db.recordPersistenceError(serErr)
 		return true, serErr
 	}
-	if lsmBytes != nil {
-		if err := db.persistencePut(key, lsmBytes); err != nil {
+	if encodedValue != nil {
+		if err := db.persistencePut(key, encodedValue); err != nil {
 			return true, err
 		}
 	}
@@ -280,9 +252,7 @@ func (db *Database) expireAtWithOption(key string, expireAtMs int64, option stri
 		return db.expireAt(key, expireAtMs)
 	}
 
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return false, err
-	}
+	db.getLiveValue(key)
 
 	sh := db.getShard(key)
 	sh.lock.Lock()
@@ -324,9 +294,9 @@ func (db *Database) expireAtWithOption(key string, expireAtMs int64, option stri
 }
 
 func (db *Database) dumpValueLocked(key string) ([]byte, bool, error) {
-	dv, exists, err := db.getLiveValue(key)
-	if err != nil || !exists || dv == nil {
-		return nil, false, err
+	dv, exists := db.getLiveValue(key)
+	if !exists || dv == nil {
+		return nil, false, nil
 	}
 	data, err := dv.Serialize()
 	if err != nil {
@@ -382,9 +352,7 @@ func (db *Database) CopyKeyTo(target *Database, sourceKey, targetKey string, rep
 }
 
 func (db *Database) touchLocked(key string) (bool, error) {
-	if _, _, err := db.getLiveValue(key); err != nil {
-		return false, err
-	}
+	db.getLiveValue(key)
 
 	sh := db.getShard(key)
 	sh.lock.Lock()
@@ -397,22 +365,18 @@ func (db *Database) touchLocked(key string) (bool, error) {
 	dv.LastAccessedAt = time.Now().UnixMilli()
 
 	var serErr error
-	var lsmBytes []byte
+	var encodedValue []byte
 	if db.hasPersistence() {
-		lsmBytes, serErr = dv.Serialize()
+		encodedValue, serErr = dv.Serialize()
 	}
 	sh.lock.Unlock()
 
 	if serErr != nil {
-		db.recordLSMError(serErr)
-		if db.persistenceWriteMode() == "weak" {
-			logger.Error("Failed to serialize value for key %s: %v", key, serErr)
-			return true, nil
-		}
+		db.recordPersistenceError(serErr)
 		return true, serErr
 	}
-	if lsmBytes != nil {
-		if err := db.persistencePut(key, lsmBytes); err != nil {
+	if encodedValue != nil {
+		if err := db.persistencePut(key, encodedValue); err != nil {
 			return true, err
 		}
 	}
