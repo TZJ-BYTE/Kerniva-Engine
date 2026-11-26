@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run reproducible Go-log, previous Kerniva, and Redis TCP comparisons on ext4."""
+"""Compare Kerniva in-memory and Go-log modes with Redis over TCP on ext4, with optional Go-log grouping, Rust maintenance, and Redis AOF rewrite."""
 
 import argparse
 from collections import defaultdict
@@ -31,8 +31,7 @@ PROFILES = {
                "rates": {"memory": [20000, 45000, 90000], "none": [10000, 45000, 90000],
                          "sync": [1500, 3500, 6000]}, "workloads": ["uniform", "hotspot"]},
 }
-PAIRS = ("go-memory:rust-memory", "redis:go-memory", "legacy-rust:go-log",
-         "redis:go-log", "rust-memory-sync:go-log", "go-log:go-log-maintained",
+PAIRS = ("redis:go-memory", "redis:go-log", "go-log:go-log-maintained",
          "go-log:go-log-grouped", "redis:go-log-grouped", "go-log-grouped-baseline:go-log-grouped",
          "go-log-grouped:go-log-grouped-maintained")
 REDIS_REWRITE_PAIRS = ("redis:redis-rewrite", "redis-rewrite:go-log-maintained",
@@ -81,10 +80,8 @@ def artifacts(runner, root, args):
         if not paths[name].is_file() and getattr(args, option) is None:
             log_command(["go", "build", "-mod=readonly", "-trimpath", "-o", paths[name], package],
                         root / f"build-{name}.log")
-    paths["legacy_server"] = args.legacy_server.expanduser().absolute() if args.legacy_server else paths["server"]
-    paths["legacy_library"] = args.legacy_library.expanduser().absolute() if args.legacy_library else paths["library"]
     paths["redis"] = Path(shutil.which(args.redis) or args.redis).expanduser().absolute()
-    wanted.extend(("legacy_server", "legacy_library", "redis"))
+    wanted.append("redis")
     if args.go_log_grouped_baseline:
         paths["grouped_baseline"] = args.go_log_grouped_baseline.expanduser().absolute()
         wanted.append("grouped_baseline")
@@ -95,40 +92,24 @@ def artifacts(runner, root, args):
             for name in wanted}
 
 
-def kernel_variant(name, backend, evidence, *, previous=False, extra=None):
-    environment = {"KERNIVA_STORAGE_BACKEND": backend}
-    if extra:
-        environment.update(extra)
+def kernel_variant(name, evidence, *, group_max=1):
     return {"name": name, "engine": "kerniva",
-            "server": evidence["legacy_server" if previous else "server"]["path"],
-            "library": evidence["legacy_library" if previous else "library"]["path"],
-            "environment": environment}
+            "server": evidence["server"]["path"],
+            "library": evidence["library"]["path"],
+            "environment": {"KERNIVA_GO_LOG_GROUP_MAX": str(group_max)}}
 
 
 def variant_sets(evidence, args):
     redis = {"name": "redis", "engine": "redis", "server": evidence["redis"]["path"]}
-    go_log = kernel_variant("go-log", "go-log", evidence,
-                            extra={"KERNIVA_COLD_START_STRATEGY": "load_all"})
-    legacy = kernel_variant("legacy-rust", "legacy", evidence, previous=True,
-                            extra={"KERNIVA_COLD_START_STRATEGY": "load_all"})
-    controls = {"memory": [kernel_variant("go-memory", "legacy", evidence, previous=True), redis],
-                "none": [go_log, legacy, redis], "sync": [go_log, legacy, redis]}
+    go_log = kernel_variant("go-log", evidence)
+    controls = {"memory": [kernel_variant("go-memory", evidence), redis],
+                "none": [go_log, redis], "sync": [go_log, redis]}
     if args.go_log_group_max > 1:
-        grouped = kernel_variant("go-log-grouped", "go-log", evidence, extra={
-            "KERNIVA_COLD_START_STRATEGY": "load_all",
-            "KERNIVA_GO_LOG_GROUP_MAX": str(args.go_log_group_max),
-        })
+        grouped = kernel_variant("go-log-grouped", evidence, group_max=args.go_log_group_max)
         if "grouped_baseline" in evidence:
             controls["sync"].append(dict(grouped, name="go-log-grouped-baseline",
                                          server=evidence["grouped_baseline"]["path"]))
         controls["sync"].append(grouped)
-    if args.experiments:
-        controls["memory"].append(kernel_variant("rust-memory", "rust-memory", evidence,
-                                                 previous=True, extra={"KERNIVA_RUST_MEMORY_SHARDS": "16"}))
-        controls["sync"].append(kernel_variant("rust-memory-sync", "rust-memory-sync", evidence, previous=True,
-                                               extra={"KERNIVA_RUST_MEMORY_SHARDS": "16",
-                                                      "KERNIVA_RUST_MEMORY_READ_DURING_SYNC": "true",
-                                                      "KERNIVA_RUST_MEMORY_GROUP_MAX": "1"}))
     if args.maintenance:
         maintainer = evidence["maintainer"]
         window = {
@@ -301,10 +282,9 @@ class RedisRewriteWindow:
 
 
 def install_extensions(runner):
-    """Reuse the original runner and verify the new storage-specific evidence."""
+    """Add independent maintenance observers to the shared runner."""
     base_case = runner.run_case
-    base_backend = runner.validate_memory_backend
-    base_wal = runner.validate_wal_measurement
+    base_golog = runner.validate_golog_measurement
     base_sample = runner.read_process_sample
     base_configuration = runner.write_server_configuration
 
@@ -317,42 +297,6 @@ def install_extensions(runner):
                                                           f"{setting} 0\n"), encoding="utf-8")
             configuration[setting] = 0
         return configuration, arguments
-
-    def validate_backend(variant, info):
-        base_backend(variant, info)
-        name = variant["name"]
-        if variant["environment"].get("KERNIVA_STORAGE_BACKEND") == "go-log":
-            if info.get("storage_backend") != "go-log" or info.get("persistence_enabled") != "true":
-                raise ValueError("INFO did not validate the Go-log persistent backend")
-            for key in ("last_sequence", "sync_count"):
-                if int(info[key]) < 0:
-                    raise ValueError(f"INFO returned a negative {key}")
-            expected_group_max = variant["environment"].get("KERNIVA_GO_LOG_GROUP_MAX", "1")
-            if info.get("log_group_max", "1") != expected_group_max:
-                raise ValueError(f"INFO did not validate log_group_max={expected_group_max}")
-            if expected_group_max != "1" and any(int(info[key]) < 0 for key in ("log_group_batches", "log_group_requests")):
-                raise ValueError("INFO returned negative Go-log group counters")
-        elif name in ("go-memory", "legacy-rust"):
-            expected = str(name == "legacy-rust").lower()
-            if info.get("persistence_enabled") != expected:
-                raise ValueError(f"INFO persistence_enabled mismatch for {name}")
-
-    def validate_measurement(before, after, measurement):
-        base_wal(before, after, measurement)
-        if after.get("storage_backend") != "go-log":
-            return
-        committed = int(after["last_sequence"]) - int(before["last_sequence"])
-        synced = int(after["sync_count"]) - int(before["sync_count"])
-        if committed < 0 or synced < 0:
-            raise ValueError("Go-log counters regressed")
-        if measurement["failures"] == 0 and committed != measurement["set"]["succeeded"]:
-            raise ValueError("Go-log committed sequences do not match acknowledged SET count")
-        group_batches = int(after.get("log_group_batches", "0")) - int(before.get("log_group_batches", "0"))
-        group_requests = int(after.get("log_group_requests", "0")) - int(before.get("log_group_requests", "0"))
-        if group_batches < 0 or not 2 * group_batches <= group_requests <= committed:
-            raise ValueError("Go-log group counters do not match committed requests")
-        if measurement["durability"] == "sync" and synced + group_requests - group_batches != committed:
-            raise ValueError("Go-log sync count does not account for all committed requests")
 
     def run_case(case_directory, variant, case, plan, benchmark, options, args, attempt_number):
         environment = variant["environment"]
@@ -376,7 +320,7 @@ def install_extensions(runner):
             return result
 
         def verify_and_finish(before, after, measurement):
-            validate_measurement(before, after, measurement)
+            base_golog(before, after, measurement)
             if observer:
                 observer.finish(require_completion=True)
             elif before.get("aof_rewrites") != after.get("aof_rewrites"):
@@ -384,18 +328,16 @@ def install_extensions(runner):
 
         if observer:
             runner.read_process_sample = sample
-        runner.validate_wal_measurement = verify_and_finish
+        runner.validate_golog_measurement = verify_and_finish
         try:
             return base_case(case_directory, variant, case, plan, benchmark, options, args, attempt_number)
         finally:
             runner.read_process_sample = base_sample
-            runner.validate_wal_measurement = validate_measurement
+            runner.validate_golog_measurement = base_golog
             if observer:
                 observer.finish()
 
     runner.write_server_configuration = write_server_configuration
-    runner.validate_memory_backend = validate_backend
-    runner.validate_wal_measurement = validate_measurement
     runner.run_case = run_case
 
 
@@ -423,11 +365,9 @@ def parse_arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=tuple(PROFILES), default="formal")
     parser.add_argument("--run-root", type=Path, help="Ext4 output directory, default logs/go-log-*")
-    parser.add_argument("--server", type=Path, help="Prebuilt candidate server on ext4")
-    parser.add_argument("--library", type=Path, help="Prebuilt candidate Rust library on ext4")
+    parser.add_argument("--server", type=Path, help="Prebuilt Kerniva server on ext4")
+    parser.add_argument("--library", type=Path, help="Prebuilt Rust recovery library on ext4")
     parser.add_argument("--client", type=Path, help="Prebuilt fixed-rate client on ext4")
-    parser.add_argument("--legacy-server", type=Path, help="Frozen baseline server, defaults to candidate binary")
-    parser.add_argument("--legacy-library", type=Path, help="Frozen baseline Rust library")
     parser.add_argument("--maintainer", type=Path, help="Prebuilt independent Rust maintainer")
     parser.add_argument("--redis", default="redis-server")
     parser.add_argument("--durabilities", type=parse_csv, default=["memory", "none", "sync"])
@@ -441,8 +381,6 @@ def parse_arguments(argv=None):
     parser.add_argument("--keys", type=int)
     parser.add_argument("--clients", type=int)
     parser.add_argument("--budget-seconds", type=int, default=43200)
-    parser.add_argument("--experiments", action=argparse.BooleanOptionalAction, default=True,
-                        help="Include historical Rust-memory variants")
     parser.add_argument("--go-log-group-max", type=int, choices=range(1, 33), default=1,
                         help="Add a paired Go-log sync run with this maximum group size")
     parser.add_argument("--go-log-grouped-baseline", type=Path,
@@ -467,8 +405,6 @@ def parse_arguments(argv=None):
     args.workloads = args.workloads or profile["workloads"]
     if not set(args.workloads) <= {"uniform", "hotspot", "insert", "miss"}:
         parser.error("Allowed workloads are uniform, hotspot, insert, miss")
-    if (args.legacy_server is None) != (args.legacy_library is None):
-        parser.error("--legacy-server and --legacy-library must be supplied together")
     if args.maintenance is None:
         args.maintenance = args.profile != "smoke" or args.maintenance_only or args.redis_rewrite
     if not any(mode in ("none", "sync") for mode in args.durabilities):
@@ -548,6 +484,14 @@ def run_plan(runner, root, evidence, args, deadline):
     return statuses
 
 
+def completed_sidecar_paths(root, variant_pattern, filename):
+    for result_path in sorted((root / "measurements").glob(f"*/cases/*/{variant_pattern}/result.json")):
+        attempt = json.loads(result_path.read_text(encoding="utf-8"))["attempt"]
+        path = result_path.parent / f"attempt-{attempt:04d}" / filename
+        if path.is_file():
+            yield path
+
+
 def write_report(root):
     analysis = root / "analysis"
     merged = defaultdict(lambda: {"failures": 0, "offered": 0})
@@ -578,12 +522,12 @@ def write_report(root):
                            f"{counts['failures']}/{counts['offered']} | {tail('get')} | {tail('set')} | "
                            f"{metric(row, 'cpu_percent_one_core')} | "
                            f"{metric(row, 'rss_sampled_peak_bytes', 1 / 2**20)} |")
-    maintenance = sorted((root / "measurements").glob("*/cases/*/go-log-maintained/maintainer.json"))
+    maintenance = list(completed_sidecar_paths(root, "go-log*-maintained", "maintainer.json"))
     if maintenance:
         summary.extend(["", "## Rust 维护进程", "",
                         "这一组服务 CPU 和 RSS 只计算 Go。清单切换与维护进程采样保存在各窗口的 maintainer.json，回收量保存在 maintainer.stdout.log。",
                         f"观察到 {len(maintenance)} 个对照窗口发布了快照。"])
-    rewrites = sorted((root / "measurements").glob("*/cases/*/redis-rewrite/redis-rewrite.json"))
+    rewrites = list(completed_sidecar_paths(root, "redis-rewrite", "redis-rewrite.json"))
     if rewrites:
         summary.extend(["", "## Redis AOF 重写", "",
                         f"观察到 {len(rewrites)} 个窗口在压测期间完成手动重写。Redis 对照组关闭自动重写。",
@@ -624,7 +568,7 @@ def main():
                   "profiles": {field: getattr(args, field) for field in
                                ("profile", "network", "read_percent", "workloads", "durabilities",
                                 "keys", "clients", "duration", "warmup", "rounds", "rates",
-                                "maintenance", "maintenance_only", "redis_rewrite", "experiments",
+                                "maintenance", "maintenance_only", "redis_rewrite",
                                 "go_log_group_max")}}
         provenance = root / "provenance.json"
         if provenance.exists() and json.loads(provenance.read_text()) != frozen:

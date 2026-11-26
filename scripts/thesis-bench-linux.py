@@ -251,7 +251,9 @@ def server_info(port):
 def metadata_sample(data_directory):
     files = []
     for path in sorted(data_directory.rglob("*")):
-        if path.is_file() and ("checkpoint" in path.name or path.suffix in (".seg", ".wal")):
+        if path.is_file() and (path.name in ("CURRENT", "active.log") or
+                               path.name.startswith("snapshot-") or
+                               path.suffix in (".seg", ".aof", ".rdb", ".manifest")):
             try:
                 stat = path.stat()
                 files.append({"path": str(path.relative_to(data_directory)), "size": stat.st_size,
@@ -370,48 +372,40 @@ def validate_measurement(measurement, case, options):
         raise ValueError("Client offered count does not match the fixed arrival plan")
 
 
-def validate_memory_backend(variant, info):
-    environment = variant["environment"]
-    backend = environment.get("KERNIVA_STORAGE_BACKEND", "").strip().lower()
-    if backend not in ("rust-memory", "rust-memory-sync"):
+def validate_golog_backend(variant, info, configuration):
+    if variant["engine"] != "kerniva":
         return
-    sync = backend == "rust-memory-sync"
-    expected = {"storage_backend": backend, "persistence_enabled": str(sync).lower()}
-    if "KERNIVA_RUST_MEMORY_SHARDS" in environment:
-        expected["memory_shards"] = str(int(environment["KERNIVA_RUST_MEMORY_SHARDS"]))
-    if sync:
-        read_during_sync = environment.get("KERNIVA_RUST_MEMORY_READ_DURING_SYNC", "false").lower()
-        expected["memory_read_during_sync"] = str(read_during_sync in ("1", "t", "true")).lower()
-        if "KERNIVA_RUST_MEMORY_GROUP_MAX" in environment:
-            expected["wal_group_max"] = str(max(1, int(environment["KERNIVA_RUST_MEMORY_GROUP_MAX"])))
-        expected["wal_requires_reopen"] = "0"
-        expected["wal_failed_commits"] = "0"
+    persistent = configuration["persistence_enabled"]
+    expected = {"storage_backend": "go-log", "persistence_enabled": str(persistent).lower()}
+    if persistent:
+        expected["persistence_durability"] = configuration["persistence_durability"]
+        group_max = variant["environment"].get("KERNIVA_GO_LOG_GROUP_MAX", configuration["go_log_group_max"])
+        expected["log_group_max"] = str(max(1, int(group_max)))
+        for key in ("last_sequence", "sync_count", "log_group_batches", "log_group_requests"):
+            if key not in info or int(info[key]) < 0:
+                raise ValueError(f"INFO must report a nonnegative {key}")
     for key, value in expected.items():
         if info.get(key) != value:
             raise ValueError(f"Kerniva effective {key} is {info.get(key)!r}, expected {value!r}")
 
 
-def validate_wal_measurement(before, after, measurement):
-    if after.get("storage_backend") != "rust-memory-sync":
+def validate_golog_measurement(before, after, measurement):
+    if after.get("storage_backend") != "go-log" or after.get("persistence_enabled") != "true":
         return
-    commits = numeric_delta(before, after, "wal_commits")
-    sync_attempts = numeric_delta(before, after, "wal_sync_attempts")
-    if commits is None or commits < 0 or commits != sync_attempts:
-        raise ValueError("Rust memory WAL commit and sync counts disagree")
-    group_limit = int(after.get("wal_group_max", "1"))
-    grouped_batches = numeric_delta(before, after, "wal_group_batches")
-    grouped_requests = numeric_delta(before, after, "wal_group_requests")
-    if group_limit > 1 and (grouped_batches is None or grouped_requests is None):
-        raise ValueError("Enabled Rust memory WAL grouping counters are missing")
-    grouped_batches = grouped_batches or 0
-    grouped_requests = grouped_requests or 0
-    if not 0 <= grouped_batches <= commits or not 2 * grouped_batches <= grouped_requests <= group_limit * grouped_batches:
-        raise ValueError("Rust memory WAL group counters disagree")
-    # Failed or timed-out requests can leave a write in flight or committed
-    # without a reply. Preserve these windows for separate analysis.
-    committed_requests = commits - grouped_batches + grouped_requests
-    if measurement["failures"] == 0 and committed_requests != measurement["set"]["succeeded"]:
-        raise ValueError("Rust memory WAL commit count does not match acknowledged writes")
+    committed = int(after["last_sequence"]) - int(before["last_sequence"])
+    synced = int(after["sync_count"]) - int(before["sync_count"])
+    if committed < 0 or synced < 0:
+        raise ValueError("Go-log counters regressed")
+    # Failed or timed-out requests can commit without a reply.
+    if measurement["failures"] == 0 and committed != measurement["set"]["succeeded"]:
+        raise ValueError("Go-log committed sequences do not match acknowledged SET count")
+    group_batches = int(after["log_group_batches"]) - int(before["log_group_batches"])
+    group_requests = int(after["log_group_requests"]) - int(before["log_group_requests"])
+    group_max = int(after["log_group_max"])
+    if group_batches < 0 or not 2 * group_batches <= group_requests <= min(committed, group_max * group_batches):
+        raise ValueError("Go-log group counters do not match committed requests")
+    if measurement["durability"] == "sync" and synced + group_requests - group_batches != committed:
+        raise ValueError("Go-log sync count does not account for all committed requests")
 
 
 def write_server_configuration(attempt, data, port, variant, case, options):
@@ -432,12 +426,12 @@ def write_server_configuration(attempt, data, port, variant, case, options):
     else:
         configuration = {"host": "127.0.0.1", "port": port, "network_type": case["network"],
                          "db_count": 1, "max_memory": options["max_memory_bytes"],
-                         "max_memory_policy": "noeviction", "persistence_type": "kerniva",
+                         "max_memory_policy": "noeviction", "storage_backend": "go-log",
                          "persistence_enabled": options["durability"] != "memory", "data_dir": str(data),
-                         "cold_start_strategy": "lazy_load", "persistence_write_mode": "strong",
+                         "cold_start_strategy": "load_all", "persistence_write_mode": "strong",
                          "persistence_durability": options["durability"] if options["durability"] != "memory" else "sync",
                          "engine_segment_size": options["segment_size_bytes"],
-                         "engine_checkpoint_after_ops": options["checkpoint_after_ops"],
+                         "go_log_group_max": 1,
                          "log_level": "error", "log_path": str(attempt / "server.log"), "pprof_enabled": False}
         config = attempt / "config.json"
         write_json(config, configuration)
@@ -516,7 +510,7 @@ def run_case(case_directory, variant, case, plan, benchmark, options, args, atte
         keys_before = command(port, "DBSIZE") if options.get("insert_writes") else None
         info_before = server_info(port)
         write_json(attempt / "info-before.json", info_before)
-        validate_memory_backend(variant, info_before)
+        validate_golog_backend(variant, info_before, configuration)
         write_json(attempt / "metadata-before.json", metadata_sample(data))
         began = time.monotonic()
 
@@ -552,8 +546,8 @@ def run_case(case_directory, variant, case, plan, benchmark, options, args, atte
         validate_measurement(measurement, case, options)
         info_after = server_info(port)
         write_json(attempt / "info-after.json", info_after)
-        validate_memory_backend(variant, info_after)
-        validate_wal_measurement(info_before, info_after, measurement)
+        validate_golog_backend(variant, info_after, configuration)
+        validate_golog_measurement(info_before, info_after, measurement)
         if keys_before is not None:
             keys_after = command(port, "DBSIZE")
             write_json(attempt / "key-counts.json", {"before": keys_before, "after": keys_after})
@@ -646,7 +640,7 @@ def run_suite(args):
                "queue_per_client": args.queue_per_client, "timeout_ms": args.timeout_ms,
                "reconnect_backoff_ms": args.reconnect_backoff_ms, "preload_batch": args.preload_batch,
                "max_memory_bytes": args.max_memory_bytes, "durability": args.durability,
-               "segment_size_bytes": args.segment_size_bytes, "checkpoint_after_ops": args.checkpoint_after_ops}
+               "segment_size_bytes": args.segment_size_bytes}
     options["duration_seconds"] = options["duration_ns"] / 1_000_000_000
     options["warmup_seconds"] = options["warmup_ns"] / 1_000_000_000
     if args.insert_writes:
@@ -775,7 +769,7 @@ def parse_arguments(argv=None):
     parser.add_argument("--keys", type=int, default=100000)
     parser.add_argument("--clients", type=int, default=64)
     parser.add_argument("--cache-bytes", "--max-memory-bytes", dest="max_memory_bytes", type=int, default=2147483648)
-    parser.add_argument("--durability", choices=("memory", "none", "flush", "sync"), default="sync")
+    parser.add_argument("--durability", choices=("memory", "none", "sync"), default="sync")
     parser.add_argument("--suite", default="core")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--hot-percent", type=int, default=0)
@@ -787,7 +781,6 @@ def parse_arguments(argv=None):
     parser.add_argument("--reconnect-backoff-ms", type=int, default=1000)
     parser.add_argument("--preload-batch", type=int, default=256)
     parser.add_argument("--segment-size-bytes", type=int, default=4194304)
-    parser.add_argument("--checkpoint-after-ops", type=int, default=1024)
     parser.add_argument("--startup-timeout", type=float, default=30)
     parser.add_argument("--preload-timeout", type=float, default=300)
     parser.add_argument("--stop-timeout", type=float, default=30)
@@ -805,7 +798,7 @@ def parse_arguments(argv=None):
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
     positive = ("rounds", "keys", "clients", "max_memory_bytes", "timeout_ms", "preload_batch", "segment_size_bytes",
-                "checkpoint_after_ops", "duration_seconds", "startup_timeout", "preload_timeout", "stop_timeout", "measurement_extra_timeout", "window_overhead_seconds")
+                "duration_seconds", "startup_timeout", "preload_timeout", "stop_timeout", "measurement_extra_timeout", "window_overhead_seconds")
     for name in positive:
         value = getattr(args, name)
         if not math.isfinite(value) or value <= 0:

@@ -20,6 +20,7 @@ def load_module(name, filename):
 
 runner = load_module("thesis_linux", "thesis-bench-linux.py")
 analysis = load_module("thesis_analysis", "thesis-analyze.py")
+orchestrator = load_module("thesis_golog", "thesis-golog-bench.py")
 
 
 class LinuxRunnerTests(unittest.TestCase):
@@ -28,9 +29,9 @@ class LinuxRunnerTests(unittest.TestCase):
                    "hot_percent": 0, "hot_keys": 1000}
         groups = [runner.parse_group("std:95:5000,10000,15000"),
                   runner.parse_group("gnet:80:1250,2500,3750")]
-        cases = runner.build_cases(groups, ["start", "candidate", "redis"], 6, 42, options)
+        cases = runner.build_cases(groups, ["go-log", "go-log-grouped", "redis"], 6, 42, options)
         self.assertEqual(len(cases), 108)
-        for variant in ("start", "candidate", "redis"):
+        for variant in ("go-log", "go-log-grouped", "redis"):
             positions = [case["position"] for case in cases if case["variant_name"] == variant]
             self.assertEqual([positions.count(position) for position in (1, 2, 3)], [12, 12, 12])
         for case in cases:
@@ -54,23 +55,51 @@ class LinuxRunnerTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             runner.read_resp(io.BytesIO(b"$4\r\nab\r\n"))
 
-    def test_wal_groups_count_each_acknowledged_request(self):
-        before = {"wal_commits": "3", "wal_sync_attempts": "3",
-                  "wal_group_batches": "1", "wal_group_requests": "4"}
-        after = {"storage_backend": "rust-memory-sync", "wal_commits": "6",
-                 "wal_sync_attempts": "6", "wal_group_max": "4",
-                 "wal_group_batches": "3", "wal_group_requests": "9"}
-        measurement = {"failures": 0, "set": {"succeeded": 6}}
-        runner.validate_wal_measurement(before, after, measurement)
-        with self.assertRaises(ValueError):
-            runner.validate_wal_measurement(before, dict(after, wal_group_requests="13"), measurement)
-        with self.assertRaises(ValueError):
-            incomplete = dict(after)
-            del incomplete["wal_group_requests"]
-            runner.validate_wal_measurement(before, incomplete, measurement)
-        with self.assertRaises(ValueError):
+    def test_golog_groups_count_each_acknowledged_request(self):
+        before = {"last_sequence": "3", "sync_count": "2",
+                  "log_group_batches": "1", "log_group_requests": "2"}
+        after = {"storage_backend": "go-log", "persistence_enabled": "true",
+                 "last_sequence": "9", "sync_count": "5", "log_group_max": "4",
+                 "log_group_batches": "3", "log_group_requests": "7"}
+        measurement = {"durability": "sync", "failures": 0, "set": {"succeeded": 6}}
+        runner.validate_golog_measurement(before, after, measurement)
+        with self.assertRaisesRegex(ValueError, "group counters"):
+            runner.validate_golog_measurement(before, dict(after, log_group_requests="11"), measurement)
+        with self.assertRaisesRegex(ValueError, "sync count"):
+            runner.validate_golog_measurement(before, dict(after, sync_count="6"), measurement)
+        with self.assertRaisesRegex(ValueError, "acknowledged SET"):
             measurement["set"]["succeeded"] = 3
-            runner.validate_wal_measurement(before, after, measurement)
+            runner.validate_golog_measurement(before, after, measurement)
+
+    def test_memory_requires_no_golog_counters(self):
+        variant = {"engine": "kerniva", "environment": {}}
+        info = {"storage_backend": "go-log", "persistence_enabled": "false"}
+        runner.validate_golog_backend(variant, info, {"persistence_enabled": False})
+        runner.validate_golog_measurement(info, info, {})
+        with self.assertRaisesRegex(ValueError, "nonnegative last_sequence"):
+            runner.validate_golog_backend(
+                variant, dict(info, persistence_enabled="true"),
+                {"persistence_enabled": True, "persistence_durability": "sync", "go_log_group_max": 1},
+            )
+
+    def test_smoke_matrix_uses_current_go_and_redis_variants(self):
+        args = orchestrator.parse_arguments([
+            "--profile", "smoke", "--go-log-group-max", "8",
+            "--maintenance", "--redis-rewrite", "--duration", "4",
+        ])
+        evidence = {name: {"path": name, "sha256": name} for name in ("server", "library", "redis", "maintainer")}
+        controls = orchestrator.variant_sets(evidence, args)
+        stages = {stage["name"]: stage for stage in orchestrator.stage_specs(args, controls)}
+        expected = {
+            "memory-uniform": ["go-memory", "redis"],
+            "none-uniform": ["go-log", "redis"],
+            "sync-uniform": ["go-log", "redis", "go-log-grouped"],
+            "none-maintenance": ["go-log", "go-log-maintained", "redis", "redis-rewrite"],
+            "sync-maintenance": ["go-log-grouped", "go-log-grouped-maintained", "redis", "redis-rewrite"],
+        }
+        self.assertEqual({name: [v["name"] for v in stage["variants"]] for name, stage in stages.items()}, expected)
+        self.assertEqual(controls["sync"][0]["environment"]["KERNIVA_GO_LOG_GROUP_MAX"], "1")
+        self.assertEqual(controls["sync"][-1]["environment"]["KERNIVA_GO_LOG_GROUP_MAX"], "8")
 
     @unittest.skipUnless(sys.platform == "linux", "Linux executable symlinks")
     def test_redis_launch_name_is_preserved(self):
@@ -103,7 +132,7 @@ class LinuxRunnerTests(unittest.TestCase):
         summary = analysis.summarize([row])
         self.assertIsNone(summary[0]["server_go_num_gc_delta_median"])
         candidate = copy.deepcopy(row)
-        candidate.update(variant="candidate", server_go_num_gc_delta=3, server_go_pause_ns_delta=4)
+        candidate.update(variant="go-log", server_go_num_gc_delta=3, server_go_pause_ns_delta=4)
         pairs = analysis.paired_rows([row, candidate])
         self.assertEqual(len(pairs), 1)
         self.assertIsNone(pairs[0]["candidate_over_reference_server_go_num_gc_delta"])
@@ -127,11 +156,11 @@ class LinuxRunnerTests(unittest.TestCase):
     def test_zero_sample_percentiles_stay_null_in_summary_and_pairs(self):
         row = {field: "group" for field in analysis.GROUP_FIELDS}
         row.update({metric: 1 for metric in analysis.SUMMARY_METRICS})
-        row.update(variant="start", round=1, seed=42, stable=False, superseded=False, failures=10,
+        row.update(variant="go-log", round=1, seed=42, stable=False, superseded=False, failures=10,
                    get_success_latency_p99_us=None, get_success_latency_p99_9_us=None)
-        row.update(result_path="start/result.json", server_sha256="server", library_sha256="library",
+        row.update(result_path="go-log/result.json", server_sha256="server", library_sha256="library",
                    client_sha256="client", offered=10)
-        candidate = dict(row, variant="candidate")
+        candidate = dict(row, variant="go-log-grouped")
         summary = analysis.summarize([row, candidate])
         self.assertTrue(all(item["get_success_latency_p99_9_us_median"] is None for item in summary))
         pair = analysis.paired_rows([row, candidate])[0]

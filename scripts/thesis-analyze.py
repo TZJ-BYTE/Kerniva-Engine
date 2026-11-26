@@ -190,9 +190,11 @@ def summarize(rows):
 
 
 DEFAULT_PAIRS = (
-    ("baseline", "final"), ("baseline", "go-only"), ("go-only", "final"),
-    ("start", "candidate"), ("redis", "start"), ("redis", "candidate"),
-    ("legacy", "rust16"), ("redis", "legacy"), ("redis", "rust16"),
+    ("redis", "go-memory"), ("redis", "go-log"), ("go-log", "go-log-grouped"),
+    ("redis", "go-log-grouped"), ("go-log-grouped-baseline", "go-log-grouped"),
+    ("go-log", "go-log-maintained"), ("go-log-grouped", "go-log-grouped-maintained"),
+    ("redis", "redis-rewrite"), ("redis-rewrite", "go-log-maintained"),
+    ("redis-rewrite", "go-log-grouped-maintained"),
 )
 
 
@@ -285,8 +287,9 @@ def render_figures(rows, output):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    colors = {"baseline": "#b14a3c", "go-only": "#a87a15", "final": "#176a96",
-              "start": "#b14a3c", "candidate": "#176a96", "redis": "#a87a15"}
+    colors = {"go-memory": "#176a96", "go-log": "#176a96", "go-log-grouped": "#367d55",
+              "go-log-maintained": "#367d55", "go-log-grouped-maintained": "#8655a0",
+              "redis": "#a87a15", "redis-rewrite": "#b14a3c"}
     figures = output / "figures"
     figures.mkdir(exist_ok=True)
     groups = defaultdict(list)
