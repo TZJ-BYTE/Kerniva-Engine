@@ -148,6 +148,11 @@ func (db *Database) editHashLocked(key string, countBeforeEviction bool, edit fu
 
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
+	// Eviction can outlast the original TTL. Use the same instant as the
+	// write, before rebuilding the hash can clear live.ExpireTime in place.
+	if originalHash != nil && live.ExpireTime > 0 && now > live.ExpireTime {
+		originalHash = nil
+	}
 
 	sh.lock.Lock()
 	if sh.data == nil {
@@ -179,7 +184,7 @@ func (db *Database) editHashLocked(key string, countBeforeEviction bool, edit fu
 		return 0, err
 	}
 	if originalHash != nil && originalHash != h {
-		// HSetMany counts against the hash before eviction. A replacement
+		// HSetMany counts against the live hash before eviction. A replacement
 		// hash contains only the distinct fields written by this command.
 		for field := range h.Data {
 			if _, exists := originalHash.Data[field]; exists {
