@@ -31,6 +31,37 @@ jobs:
           $env:PATH = "C:\msys64\mingw64\bin;C:\msys64\ucrt64\bin;" + $env:PATH
           $env:CGO_ENABLED = "1"
           ./scripts/test.ps1 -Race
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        with:
+          python-version: '3.12'
+      - name: Python standard-library tests
+        if: runner.os == 'Linux' || runner.os == 'Windows'
+        run: python -B -S -m unittest discover -s scripts -p "test_*.py" -v
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
+        with:
+          node-version: '24'
+      - name: Workbench archive tests
+        if: runner.os == 'Linux'
+        run: node --test scripts/test_workbench_archive.mjs
+      - name: Formal models
+        if: runner.os == 'Linux'
+        run: |
+          python -B tests/formal/persistence_edit.py
+          python -B -m pip install --only-binary=:all: z3-solver==5.5.0
+          python -B tests/formal/zrange.py
+          python -B tests/formal/resp_integer.py
+          python -B tests/formal/stream_window.py
+      # Wails uses the native Windows backend. The nested module requires its own Go version.
+      - uses: actions/setup-go@v5
+        if: runner.os == 'Windows'
+        with:
+          go-version-file: desktop/go.mod
+          cache: false
+      - name: Desktop backend tests
+        if: runner.os == 'Windows'
+        run: go -C desktop test -mod=readonly -count=1 ./...
       - uses: actions/upload-artifact@v4
         with:
           name: kerniva-${{ runner.os }}-${{ runner.arch }}
