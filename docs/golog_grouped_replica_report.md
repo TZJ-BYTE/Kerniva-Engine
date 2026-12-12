@@ -32,7 +32,7 @@ Windows 和 WSL 的 Go 竞态检测与 Rust 测试通过。实际 net 和 gnet �
 ~~~bash
 bash scripts/build.sh
 python3 -B scripts/thesis-golog-bench.py --profile formal \
-  --durabilities sync --workloads uniform --no-maintenance --no-experiments \
+  --durabilities sync --workloads uniform --no-maintenance \
   --go-log-group-max 8 --rounds 3 --duration 10 --warmup 2 \
   --read-percent 50 --rate sync=3000
 ~~~

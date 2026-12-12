@@ -2,7 +2,7 @@
 
 Kerniva 是 Go 实现的 Redis 协议兼容内存数据库，支持标准库 net 与 gnet 两种网络入口。当前毕设方案由 Go 处理请求和追加分段日志，独立 Rust 进程生成全量快照并回收旧段，Go 启动时通过 C ABI 复用 Rust 恢复逻辑。
 
-Go 主库提供两个持久化开关。`go_log_enabled` 控制每次变更是否写入增量日志，`snapshot_enabled` 控制定时保存全量快照。可在 YAML 或 Windows 受管实例的设置中分别开关。单机从已有 WAL 首次切到仅快照时，主库用同版 Rust 动态库读取旧日志，之后可直接从全量快照启动。重新开启日志时，主库会从最新快照为各逻辑库建立基线。[持久化开关、恢复及切换示例](docs/verification/persistence-modes.md)
+Go 主库提供两个独立的持久化开关。`go_log_enabled` 控制每次变更是否写入 Go 增量日志，`snapshot_enabled` 控制主库是否定时保存全量快照。历史验收报告将开启同步确认的 Go 增量日志简称为 WAL。仅开快照时，业务写入在内存中完成，强制结束进程后恢复到最后一次完整发布的快照。复制使用 Go 封存的增量段和 Rust 发布的快照。[持久化开关、恢复及切换示例](docs/verification/persistence-modes.md)
 
 数据库工作台提供原生桌面窗口、鼠标终端、浏览器和命令式终端。可连接本地或远程 Kerniva、Redis 单机和 Redis Cluster，在「数据浏览」切换当前逻辑库、分页查看键值。Windows x64 离线安装器自带工作台和单机引擎。在「连接 → 本机实例」选引擎和数据位置后即可部署，关掉桌面窗口仍能使用数据库。Windows 便携包的两个入口是 `Kerniva Workbench.exe` 和 `Kerniva-TUI.cmd`，Linux 包的两个入口是 `./kerniva-workbench` 和 `./kerniva-tui`。[工作台用法](docs/database_workbench.md) · [桌面打包与验收](docs/verification/native-workbench.md) · [Windows 安装与系统服务](packaging/desktop/windows-installation.md)
 
@@ -31,7 +31,7 @@ bash kerniva shell
 - 同步持久化时的异分片热读并行与提交后缓存发布。
 - 配置校验、轮转日志、优雅停止，以及覆盖 Rust 和 Go 的测试脚本。
 
-COMMAND 返回命令及子命令信息。具体参数边界以命令实现和回归测试为准。
+`COMMAND` 返回命令及子命令信息，当前目录包含 `SELECT` 在内的 164 项。可用 `COMMAND COUNT` 和 `COMMAND GETKEYS` 检查条目数与键位置。具体参数边界见[命令目录回归](internal/server/command_directory_test.go)。
 
 ## 构建与运行
 
@@ -41,7 +41,7 @@ COMMAND 返回命令及子命令信息。具体参数边界以命令实现和回
 
 ~~~powershell
 ./scripts/build.ps1
-./bin/kerniva-server.exe -config ./config.golog.yaml
+./bin/kerniva-server.exe
 ~~~
 
 另开终端启动维护进程或使用客户端。
@@ -57,7 +57,7 @@ WSL 2 是主要开发和性能测试环境。将仓库克隆到 Linux 家目录�
 
 ~~~bash
 bash scripts/build.sh
-./bin/kerniva-server -config ./config.golog.yaml
+./bin/kerniva-server
 ~~~
 
 另开终端启动维护进程。以 `redis-cli` 或自带客户端对服务端发送命令。
@@ -76,7 +76,7 @@ redis-cli -p 16379 GET sample
 
 ## 配置
 
-毕设运行入口为 `-config ./config.golog.yaml`。原来的 `config.yaml` 仍可读取旧格式数据。`KERNIVA_*` 环境变量覆盖配置文件。YAML 字段拼写错误、格式错误和非法值会使启动失败。
+服务默认读取当前工作目录的 `config.yaml`。从仓库根目录直接启动、执行 `kerniva start` 或使用内建默认配置，都使用 `go-log`。`config.golog.yaml` 为现有脚本提供相同设置。`KERNIVA_*` 环境变量可覆盖配置文件。使用旧 Rust KV 或 Rust 主存原型持久化的实例，请在原版本导出数据，再导入使用独立数据目录的新版实例。
 
 | 项目 | 仓库配置 | 语义 |
 | --- | --- | --- |
@@ -90,11 +90,11 @@ redis-cli -p 16379 GET sample
 | go_log_enabled / snapshot_enabled | 均省略 | 保留既有 Go 日志和外部 Rust 整理行为。显式设置可独立选择增量日志与定时全量快照 |
 | snapshot_interval_seconds | 300 | 开启独立快照时两次定时保存的间隔，单位为秒 |
 | 封存条件 | 4 MiB 或 30 秒 | 非空日志达到任意条件可封存 |
-| 日志 | `./logs/kerniva-go-log.log` | 同时写 stderr，记录进程运行情况 |
+| 运行日志 | `./logs/kerniva.log` | 同时写 stderr，记录进程运行情况 |
 
 `none` 在追加完成后确认，掉电可丢失未同步的数据。`sync` 等待文件同步。`max_memory` 按键和值的近似大小统计，每库应用 `noeviction`。TTL 由 Go 判定，快照保留绝对到期时间。
 
-`go_log_group_max` 取 0 或 1 时逐请求同步。同步 Go 日志可以设置 2 到 32。写者只取已经排队的请求，每条保留独立提交序号和日志帧，整批同步成功后才确认。切回仅支持上限 16 的旧服务端前，先把配置调到 16 或以下。
+在 `sync` 下，`go_log_group_max` 取 0 或 1 时逐请求同步，取 2 到 32 时只合并已经排队的请求。每条请求保留独立提交序号和日志帧，整批同步成功后才确认。省略该字段时，`sync` 默认取 8，`none` 默认取 0。
 
 ## 整体框架
 
@@ -104,8 +104,10 @@ flowchart TD
     B --> C[Go 连接 worker]
     C --> D[命令 / 事务 / Lua / PubSub]
     D --> E[DBManager 与分片缓存]
+    E -->|开启独立快照| P[(Go 全量快照)]
+    P -->|仅快照恢复| E
     E --> F[变更暂存 / 失败回滚 / 写批次]
-    F --> G[Go 按库追加日志]
+    F -->|开启增量日志| G[Go 按库追加日志]
     G --> H[(封存日志段)]
     H --> I[独立 Rust 维护进程]
     I --> J[(按提交序号发布快照和 CURRENT)]
@@ -132,13 +134,23 @@ internal/datastruct/        数据类型、序列化与 ZSet 有序索引
 internal/golog/             Go 日志编码、追加和封存
 internal/gologreplica/      Linux 本地异步复制与副本安装
 internal/rustengine/        跨平台动态库加载与 C ABI
-kerniva_engine/             Rust 恢复、维护命令、历史引擎与 C header
+kerniva_engine/             Rust 日志恢复、快照维护命令与 C header
 pkg/logger/                 分级与轮转日志
 scripts/                    构建、清理、测试和 TCP benchmark
 .github/workflows/          Windows / Linux / macOS CI
 ~~~
 
 ## 验证与性能
+
+### 代码审计和回归
+
+2026 年 12 月 12 日的[代码审计](docs/verification/codebase-audit.md)覆盖 39 个模块。按审计时工作区的同一口径，Windows 服务端编译涉及的仓内 Go 源码从 21,950 行降至 17,919 行。全库非测试代码净减 4,129 行，测试和模型净增 4,251 行。[逐模块处置与行数](docs/verification/optimization-20261212/modules.csv)
+
+在专门覆盖大对象局部操作的 72 组内存对照里，有 19 组吞吐中位数提升超过 100 倍。这个结果不能推及短键、同步写或复制。同步写仍观察到秒级慢批次。[性能对照与限制](docs/verification/optimization-20261212.md) · [历史修复、性质测试与模型前提](docs/verification/rank-and-regression-properties.md)
+
+### 持久化和复制历史对照
+
+当前默认构建已在 Windows 验证强杀后恢复，在 WSL 验证一主两从追赶。同步 Go 增量日志、合并上限 8 的两轮 65 秒复验中，95% 读、6,000 请求/s 共 78 万次全部成功。50% 写、3,000 请求/s 仍会积压，较慢一轮有 1,600 个请求在发出前超时，另有 35 个 SET 等待回包超时。这一档的持续吞吐尚未达标。[当前构建的配置、逐窗数字与复现命令](docs/verification/persistence-modes.md#2026-11-26-默认入口与复制复验)
 
 2026-11-26 的 WSL gnet 五配置对照完成 40 个正式窗。50% 写、3,000 请求/s 和 95% 读、6,000 请求/s 共投递 540 万次，零失败。6 个窗的 SET p99 超过 100 ms，包含主库单跑时段。高读档随后复验的完整拓扑增量为 +0.442、+0.934 ms，未达到预登记的重复性阈值。[逐窗尾延迟、复制正确性与独立复算](docs/verification/replica-set-tail.md)
 
@@ -166,12 +178,28 @@ Windows 原生写盘探针现可把每次同步与文件刷新、磁盘事件、
 
 Go 主库现按存活条目分块收集快照，减少在全局执行锁内复制数组的时间。在同样开启快照、95% 读、6,000/s、10 万个压测键的无探针对照中，全窗 GET p99.9 两组分别从 11.01 降至 1.68 ms、从 13.11 降至 1.63 ms。GET p99 仍约为 1.3 ms。[持锁测量、无探针对照与兼容性核验](docs/verification/primary-snapshot-load.md#最终实现的无探针对照)
 
+### 运行测试
+
+下列入口分别在 Windows 和 Unix 上构建本机依赖、运行 Rust 测试和 Go 根模块竞态检查。使用与运行环境相符的一条即可。
+
 ~~~powershell
 ./scripts/test.ps1 -Race
 ~~~
 
 ~~~bash
 bash scripts/test.sh -race
+~~~
+
+[持续集成](.github/workflows/ci.yml)还会独立运行 Windows 桌面模块、工作台和形式模型。桌面后端使用 `desktop/go.mod` 指定的 Go 工具链。以下命令使用 Python 3.12、Node.js 24 和 uv。标准库测试会跳过依赖可选终端组件的用例。
+
+~~~sh
+go -C desktop test -mod=readonly -count=1 ./...  # Windows
+python -B -S -m unittest discover -s scripts -p "test_*.py" -v
+node --test scripts/test_workbench_archive.mjs
+python -B tests/formal/persistence_edit.py
+uv run --isolated --with z3-solver==5.5.0 python -B tests/formal/resp_integer.py
+uv run --isolated --with z3-solver==5.5.0 python -B tests/formal/stream_window.py
+uv run --isolated --with z3-solver==5.5.0 python -B tests/formal/zrange.py
 ~~~
 
 脚本依次运行 Rust 测试、构建 release 动态库和 Go 二进制，再运行 Go 测试。原生库缺失或任一步失败会使脚本失败。原生持久化回归使用临时目录。
@@ -194,6 +222,8 @@ go run ./scripts/bench -addr 127.0.0.1:16379 -clients 1,16,64 -requests 10000 -n
 
 ## 文档
 
+当前采用 Go 日志与 Rust 快照。旧版 Rust 主存原型、选型实验和已结束的阶段计划可查阅[退役前的历史文档](https://github.com/TZJ-BYTE/Kerniva-Engine/tree/80a1dff3d335dc62b8088cf759b4eff69f1e5585/docs)。请以本分支的配置示例启动新实例。
+
 - [毕设最终架构与验收方案](docs/architecture/adr-0002-thesis-go-cache-rust-segments.md)
 - [Go-log 主库、Rust 快照和只读副本架构图](docs/architecture/kerniva-current-architecture.svg)
 - [无人值守实施与对照计划](docs/golog_unattended_plan.md)
@@ -206,7 +236,5 @@ go run ./scripts/bench -addr 127.0.0.1:16379 -clients 1,16,64 -requests 10000 -n
 - [副本读取缓冲区复用、常驻内存及 64 MiB 增量追赶实测](docs/verification/replica-reader-reuse.md)
 - [统一工作台验收](docs/verification/unified-workbench.md)
 - [现阶段验收计划](docs/golog_next_stage_plan.md)
-- [历史 Rust 主存内核实验记录](docs/rust_memory_wsl_report.md)
-- [历史 WSL 与 Redis 对照实验](docs/thesis_second_overnight_report.md)
 
 项目由 TZJ-BYTE 维护。[提交或查看问题](https://github.com/TZJ-BYTE/Kerniva-Engine/issues)
