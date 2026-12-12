@@ -23,7 +23,7 @@ class ManagedReplicationTests(unittest.TestCase):
                   embedded(root) as manager):
                 demo = manager.demo
                 self.assertEqual(manager.label, str(Path(work)))
-                self.assertEqual(demo.primary.command, [root / "kerniva-server", "-config", root / "primary.json"])
+                self.assertEqual(demo.primary.command, [root / "kerniva-server", "-config", Path(work) / "primary.json"])
                 self.assertEqual(demo.source.command[:2], [root / "kerniva-replica", "serve"])
                 self.assertEqual(demo.primary.environment["KERNIVA_ENGINE_LIBRARY"], str(root / "libkerniva_engine.so"))
                 request = {"op": "change", "path": "marker", "body": {"db": 1, "value": "标记"}}
