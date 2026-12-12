@@ -9,8 +9,8 @@ import (
 
 var errWrongType = errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
 
-// borrowValue returns a read-only view while the caller holds operationMu
-// exclusively. Do not retain it after unlocking or return its mutable storage.
+// borrowValue returns a read-only view under beginKeyRead or the exclusive
+// operation lock. Do not retain it after unlocking or return its mutable storage.
 func borrowValue[T any](db *Database, key string) (*T, error) {
 	if db.closed {
 		return nil, errDatabaseClosed

@@ -58,7 +58,7 @@ func (db *Database) lockHotKey(key string, exclusive bool) *sync.RWMutex {
 		} else {
 			lock.RLock()
 		}
-		done := db.pendingStringWrites[index][key]
+		done := db.pendingWrites[index][key]
 		if done == nil {
 			return lock
 		}

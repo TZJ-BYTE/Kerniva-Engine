@@ -20,7 +20,11 @@ func dispatchCommand(dst []byte, ctx *ConnectionContext, manager *database.DBMan
 		}
 		return appendBlockingListResponse(dst, ctx, cmd, args), false
 	}
-	hotKey := (cmd == "GET" && len(args) == 1) || (cmd == "SET" && len(args) == 2) || (cmd == "INCR" && len(args) == 1)
+	// The database orders these single-key operations. In particular, an
+	// HGET waiting for a pending HSET must not block other databases.
+	hotKey := ((cmd == "GET" || cmd == "INCR") && len(args) == 1) ||
+		((cmd == "SET" || cmd == "HGET") && len(args) == 2) ||
+		(cmd == "HSET" && len(args) == 3)
 	// PING only builds a reply, SELECT changes the connection, and INFO
 	// samples counters under the database's own locks. They can share the
 	// execution gate with a durable write without stalling unrelated GETs.

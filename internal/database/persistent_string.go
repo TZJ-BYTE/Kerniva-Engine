@@ -42,7 +42,19 @@ func (db *Database) setPersistentString(key, value []byte, row *writetrace.Reque
 	// V3 strings contain a 22-byte header. Serialize starts with capacity 128
 	// and may grow its buffer. Reserve a conservative bound before allocating.
 	encodedBudget := max(int64(128), 2*(int64(len(value))+22))
-	reservation := residentSize + encodedBudget
+	return db.commitPersistentValue(k, residentSize+encodedBudget, row, func() (*datastruct.DataValue, int64) {
+		return &datastruct.DataValue{
+			Value:          &datastruct.BytesString{Data: append([]byte(nil), value...)},
+			LastAccessedAt: time.Now().UnixMilli(),
+		}, residentSize - oldSize
+	})
+}
+
+// commitPersistentValue reserves space before prepare builds the private value
+// and reports its resident size delta. The caller holds operationMu for reading
+// and the key stripe for writing. Only the stripe is released during I/O.
+// A rejected reservation leaves the key untouched for an exclusive retry.
+func (db *Database) commitPersistentValue(k string, reservation int64, row *writetrace.Request, prepare func() (*datastruct.DataValue, int64)) (bool, error) {
 	for {
 		used := atomic.LoadInt64(&db.usedMemory)
 		if reservation > db.maxMemory-used {
@@ -61,25 +73,22 @@ func (db *Database) setPersistentString(key, value []byte, row *writetrace.Reque
 		db.updateMemoryUsage(memoryDelta)
 		db.pendingMemory.Add(-reservation)
 		if pendingDone != nil {
-			delete(db.pendingStringWrites[index], stableKey)
+			delete(db.pendingWrites[index], stableKey)
 			close(pendingDone)
 		}
 	}()
 
-	next := &datastruct.DataValue{
-		Value:          &datastruct.BytesString{Data: append([]byte(nil), value...)},
-		LastAccessedAt: time.Now().UnixMilli(),
-	}
+	next, delta := prepare()
 	encoded, err := next.Serialize()
 	if err != nil {
 		db.recordPersistenceError(err)
 		return true, err
 	}
-	if db.pendingStringWrites[index] == nil {
-		db.pendingStringWrites[index] = make(map[string]chan struct{})
+	if db.pendingWrites[index] == nil {
+		db.pendingWrites[index] = make(map[string]chan struct{})
 	}
 	pendingDone = make(chan struct{})
-	db.pendingStringWrites[index][stableKey] = pendingDone
+	db.pendingWrites[index][stableKey] = pendingDone
 	lock := &db.hotLocks[index]
 	lock.Unlock()
 	err = db.writeBatchTraced([]golog.WriteOp{{Key: stringToBytesRO(stableKey), Value: encoded}}, row)
@@ -91,13 +100,14 @@ func (db *Database) setPersistentString(key, value []byte, row *writetrace.Reque
 
 	// Same-key waiters remain asleep until the value, WATCH version and budget are published
 	// complete. The pending value was private throughout the durable write.
+	sh := &db.shards[index]
 	sh.lock.Lock()
 	if sh.data == nil {
 		sh.data = make(map[string]*datastruct.DataValue)
 	}
 	sh.data[stableKey] = next
 	sh.lock.Unlock()
-	memoryDelta += residentSize - oldSize
+	memoryDelta += delta
 	db.BumpKeyVersions(stableKey)
 	return true, nil
 }

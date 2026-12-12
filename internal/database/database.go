@@ -62,17 +62,17 @@ type Database struct {
 	manager     *DBManager
 	operationMu sync.RWMutex
 	hotLocks    [ShardCount]sync.RWMutex
-	// Each hot lock protects its pending entries. Only durable string writes
+	// Each hot lock protects its pending entries. Only durable key-local writes
 	// allocate entries, and same-key callers wait for publication or failure.
-	pendingStringWrites [ShardCount]map[string]chan struct{}
-	mutation            *mutationState
-	closed              bool
-	changeMu            sync.Mutex
-	changeCh            chan struct{}
-	id                  int
-	shards              [ShardCount]shard
-	versions            [ShardCount]keyVersionShard
-	modEpoch            atomic.Uint64
+	pendingWrites [ShardCount]map[string]chan struct{}
+	mutation      *mutationState
+	closed        bool
+	changeMu      sync.Mutex
+	changeCh      chan struct{}
+	id            int
+	shards        [ShardCount]shard
+	versions      [ShardCount]keyVersionShard
+	modEpoch      atomic.Uint64
 
 	// Go 写前日志（可选）
 	goLog                *golog.Writer

@@ -2,6 +2,7 @@ package database
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"path"
@@ -14,11 +15,59 @@ import (
 )
 
 func (db *Database) hSetFields(key string, fields, values []string, countBeforeEviction bool) (int64, error) {
+	if len(fields) == 1 && db.hasPersistence() {
+		created, handled, err := db.setPersistentHashField(key, fields, values)
+		if handled {
+			if countBeforeEviction && err != nil {
+				return 0, err
+			}
+			return created, err
+		}
+		// Recheck under the exclusive lock after dropping both shared-path locks.
+	}
 	if err := db.lockOpen(); err != nil {
 		return 0, err
 	}
 	defer db.operationMu.Unlock()
 	return db.hSetFieldsOperationLocked(key, fields, values, countBeforeEviction)
+}
+
+// setPersistentHashField runs under the same key and lifecycle locks as SET.
+// Only resident, non-expiring hashes qualify. Never mutate the published map.
+func (db *Database) setPersistentHashField(key string, fields, values []string) (int64, bool, error) {
+	stripe := db.beginSetOperation(key)
+	defer db.endKeyOperation(stripe, true)
+	if stripe == nil {
+		return 0, false, nil
+	}
+	if db.closed {
+		return 0, true, errDatabaseClosed
+	}
+	sh := db.getShard(key)
+	sh.lock.RLock()
+	previous := sh.data[key]
+	sh.lock.RUnlock()
+	if previous == nil || previous.ExpireTime != 0 {
+		return 0, false, nil
+	}
+	h, ok := previous.Value.(*datastruct.Hash)
+	if !ok || h == nil {
+		return 0, false, nil
+	}
+	// Budget the new map as if inserting a field. The resident estimate
+	// includes 32 bytes per entry, enough for both V3 length prefixes and
+	// the scratch slice of sorted string keys used while encoding.
+	size := previous.ApproximateSize() + int64(len(fields[0])) + int64(len(values[0])) + datastruct.HashFieldOverhead
+	reservation := int64(len(key)) + size + max(int64(128), 2*size)
+	var created int64
+	handled, err := db.commitPersistentValue(key, reservation, nil, func() (*datastruct.DataValue, int64) {
+		next := &datastruct.Hash{Data: make(map[string]string, len(h.Data)+1)}
+		maps.Copy(next.Data, h.Data)
+		var delta int64
+		created, delta = writeHashFields(next, fields, values)
+		return &datastruct.DataValue{Value: next, LastAccessedAt: time.Now().UnixMilli()}, delta
+	})
+	return created, handled, err
 }
 
 func (db *Database) hSetFieldsOperationLocked(key string, fields, values []string, countBeforeEviction bool) (created int64, err error) {
@@ -469,11 +518,9 @@ func (db *Database) HMSet(key string, fields, values []string) error {
 	return err
 }
 
-func (db *Database) HGet(key, field string) (result0 string, result1 bool, err error) {
-	if err = db.lockOpen(); err != nil {
-		return
-	}
-	defer db.operationMu.Unlock()
+func (db *Database) HGet(key, field string) (string, bool, error) {
+	stripe := db.beginKeyRead(key)
+	defer db.endKeyOperation(stripe, false)
 	return db.hGetLocked(key, field)
 }
 

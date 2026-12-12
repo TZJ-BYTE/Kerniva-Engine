@@ -384,7 +384,7 @@ func TestPersistentFailedCommitWakesSameKeyReadersAndWriter(t *testing.T) {
 	if db.KeyVersion(key) != version+1 || db.pendingMemory.Load() != 0 || atomic.LoadInt64(&db.usedMemory) != wantMemory {
 		t.Fatal("failed commit left pending state, an incorrect WATCH version or memory budget")
 	}
-	if len(db.pendingStringWrites[getShardIndex(key)]) != 0 {
+	if len(db.pendingWrites[getShardIndex(key)]) != 0 {
 		t.Fatal("same-key completion retained a pending entry")
 	}
 }

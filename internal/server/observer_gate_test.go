@@ -35,36 +35,78 @@ func TestObserverCommandsCanRunAlongsideOrdinaryWrite(t *testing.T) {
 	}
 }
 
-func TestSlowInfoAllowsIndependentGet(t *testing.T) {
-	manager := newExecutionTestManager(t)
-	observer := NewConnectionContext(manager.GetDefaultDB(), nil, nil)
-	peer := NewConnectionContext(manager.GetDefaultDB(), nil, nil)
-	dispatchTestCommand(peer, manager, "SELECT", "1")
-	dispatchTestCommand(peer, manager, "SET", "witness", "value")
+func TestSlowHandlerAllowsIndependentGet(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		args    [][]byte
+	}{
+		{"INFO", nil},
+		{"HSET", [][]byte{[]byte("hash"), []byte("field"), []byte("value")}},
+		{"HGET", [][]byte{[]byte("hash"), []byte("field")}},
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			manager := newExecutionTestManager(t)
+			writer := NewConnectionContext(manager.GetDefaultDB(), nil, nil)
+			peer := NewConnectionContext(manager.GetDefaultDB(), nil, nil)
+			dispatchTestCommand(peer, manager, "SELECT", "1")
+			dispatchTestCommand(peer, manager, "SET", "witness", "value")
 
-	// Hold the INFO handler at a deterministic barrier, as can happen
-	// when GetStats waits on the durable writer for another database.
-	barrier := executionBarrierCommand{make(chan struct{}, 1), make(chan struct{})}
-	registry := command.NewCommandRegistry()
-	registry.Register("INFO", barrier)
-	infoDone := make(chan struct{})
-	go func() {
-		dispatchCommand(nil, observer, manager, registry, "INFO", nil)
-		close(infoDone)
-	}()
-	defer func() {
-		close(barrier.resume)
-		<-infoDone
-	}()
-	<-barrier.entered
-	read := make(chan string, 1)
-	go func() { read <- dispatchTestCommand(peer, manager, "GET", "witness") }()
-	select {
-	case reply := <-read:
-		if reply != "$5\r\nvalue\r\n" {
-			t.Fatalf("GET returned %q", reply)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("DB 1 GET waited for DB 0 INFO")
+			// Hold just the handler. A pending write or a read waiting for it
+			// must not take the whole manager's gate exclusively.
+			barrier := executionBarrierCommand{make(chan struct{}, 1), make(chan struct{})}
+			registry := command.NewCommandRegistry()
+			registry.Register(tc.command, barrier)
+			done := make(chan struct{})
+			go func() {
+				dispatchCommand(nil, writer, manager, registry, tc.command, tc.args)
+				close(done)
+			}()
+			defer func() {
+				close(barrier.resume)
+				<-done
+			}()
+			select {
+			case <-barrier.entered:
+			case <-done:
+				t.Fatal("handler did not reach the barrier")
+			case <-time.After(time.Second):
+				t.Fatal("handler did not start")
+			}
+			read := make(chan string, 1)
+			go func() { read <- dispatchTestCommand(peer, manager, "GET", "witness") }()
+			select {
+			case reply := <-read:
+				if reply != "$5\r\nvalue\r\n" {
+					t.Fatalf("GET returned %q", reply)
+				}
+			case <-time.After(time.Second):
+				t.Fatalf("DB 1 GET waited for DB 0 %s", tc.command)
+			}
+		})
 	}
+}
+
+func TestSingleFieldHashWatchAndQueue(t *testing.T) {
+	manager := newExecutionTestManager(t)
+	a := NewConnectionContext(manager.GetDefaultDB(), nil, nil)
+	b := NewConnectionContext(manager.GetDefaultDB(), nil, nil)
+	call := func(c *ConnectionContext, want, cmd string, args ...string) {
+		t.Helper()
+		if got := dispatchTestCommand(c, manager, cmd, args...); got != want {
+			t.Fatalf("%s %q = %q, want %q", cmd, args, got, want)
+		}
+	}
+	call(a, "+OK\r\n", "WATCH", "hash")
+	call(a, "+OK\r\n", "MULTI")
+	call(a, "+QUEUED\r\n", "HSET", "hash", "f", "stale")
+	call(b, "$-1\r\n", "HGET", "hash", "f")
+	call(b, ":1\r\n", "HSET", "hash", "f", "live")
+	call(a, "*-1\r\n", "EXEC")
+	call(a, "+OK\r\n", "WATCH", "hash")
+	call(b, ":1\r\n", "HSET", "other", "f", "unrelated")
+	call(a, "+OK\r\n", "MULTI")
+	call(a, "+QUEUED\r\n", "HGET", "hash", "f")
+	call(a, "+QUEUED\r\n", "HSET", "hash", "f", "final")
+	call(a, "*2\r\n$4\r\nlive\r\n:0\r\n", "EXEC")
+	call(b, "$5\r\nfinal\r\n", "HGET", "hash", "f")
 }

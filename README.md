@@ -28,7 +28,7 @@ bash kerniva shell
 - Go 常驻分片内存、按库分段日志、原子写批次和绝对 TTL。
 - Rust 独立调度快照、清单原子发布、封存段回收与恢复。
 - 一主两从按逻辑库追赶封存日志，落后时用快照补齐。可通过 `kerniva-replica follow --snapshot-concurrency N` 限制单个副本的快照并发数，默认 `0`。[复制配置与恢复语义](docs/architecture/adr-0003-sealed-log-replication.md)
-- 同步持久化时的异分片热读并行与提交后缓存发布。
+- 同步持久化时，普通 `SET` 和符合条件的单字段 `HSET` 可以在等待落盘时放行同一分片的其他键，提交成功后再发布新值。
 - 配置校验、轮转日志、优雅停止，以及覆盖 Rust 和 Go 的测试脚本。
 
 `COMMAND` 返回命令及子命令信息，当前目录包含 `SELECT` 在内的 164 项。可用 `COMMAND COUNT` 和 `COMMAND GETKEYS` 检查条目数与键位置。具体参数边界见[命令目录回归](internal/server/command_directory_test.go)。
@@ -95,6 +95,8 @@ redis-cli -p 16379 GET sample
 `none` 在追加完成后确认，掉电可丢失未同步的数据。`sync` 等待文件同步。`max_memory` 按键和值的近似大小统计，每库应用 `noeviction`。TTL 由 Go 判定，快照保留绝对到期时间。
 
 在 `sync` 下，`go_log_group_max` 取 0 或 1 时逐请求同步，取 2 到 32 时只合并已经排队的请求。每条请求保留独立提交序号和日志帧，整批同步成功后才确认。省略该字段时，`sync` 默认取 8，`none` 默认取 0。
+
+当 `noeviction`、有足够临时预算、哈希已驻留且没有 TTL 时，单字段 `HSET` 在私有副本上更新并等待日志提交。此时同键的 `HGET` 等待提交或回滚，无关的普通读取可以继续。新建哈希、多字段写入和预算不足等情况沿用原有独占路径。事务、脚本和快照仍可能让读写排队。临时预留也会计入 `INFO` 的内存读数。
 
 ## 整体框架
 
@@ -197,6 +199,7 @@ go -C desktop test -mod=readonly -count=1 ./...  # Windows
 python -B -S -m unittest discover -s scripts -p "test_*.py" -v
 node --test scripts/test_workbench_archive.mjs
 python -B tests/formal/persistence_edit.py
+python -B tests/formal/pending_commit.py
 uv run --isolated --with z3-solver==5.5.0 python -B tests/formal/resp_integer.py
 uv run --isolated --with z3-solver==5.5.0 python -B tests/formal/stream_window.py
 uv run --isolated --with z3-solver==5.5.0 python -B tests/formal/zrange.py

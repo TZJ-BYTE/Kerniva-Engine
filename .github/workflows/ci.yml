@@ -49,6 +49,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           python -B tests/formal/persistence_edit.py
+          python -B tests/formal/pending_commit.py
           python -B -m pip install --only-binary=:all: z3-solver==5.5.0
           python -B tests/formal/zrange.py
           python -B tests/formal/resp_integer.py
