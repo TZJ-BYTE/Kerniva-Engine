@@ -21,6 +21,15 @@ Windows 可在仓库根目录用 Windows Python 启动图形工作台，由 WSL 
 
 也可以在 Linux 或 WSL 中直接运行第一组命令。停止创建演示的工作台会结束它管理的四个服务。
 
+工作台和旧面板通过 [managed_replication.py](../scripts/managed_replication.py) 共用主库、发布端和两台副本的启动与清理逻辑。普通连接或附着已有服务时，工作台不会启动这四个进程。手工复制旧入口时，请一同保留该模块、`replica-demo-ui/` 和 `workbench-ui/`。桌面包已将 WSL 工作进程要用的源码放在一起。
+
+完成 Linux 构建后，可在仓库根目录依次运行两次隔离验收。第一次让工作台管理复制环境。第二次用 `--attach` 单独启动临时旧面板，验证工作台退出后原来的服务仍能访问，再结束面板并核对监听端口已经释放。两种方式都会检查跨库隔离、暂停与恢复、标记读回和历史分页。
+
+~~~bash
+python3 -B scripts/test_workbench_integration.py
+python3 -B scripts/test_workbench_integration.py --attach
+~~~
+
 ## 附着已有实例
 
 如果已有回环控制器，可用以下命令将其绑定到统一工作台。旧脚本仍可作为兼容控制器启动已有流程。

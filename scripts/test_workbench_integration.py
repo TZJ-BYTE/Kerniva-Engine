@@ -1,7 +1,7 @@
 """Exercise the local Workbench API, interactive shell, and optional Chromium UI."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -38,13 +38,32 @@ def wait_for(probe, description, seconds=15):
     raise RuntimeError(f"Timed out waiting for {description}")
 
 
-@contextmanager
-def workbench(args, root):
+def workbench(args, root, panel):
     command = [sys.executable, "-u", "-B", str(WORKBENCH), "--parent-stdin",
-               "--with-demo", "--config", str(root / "workbench.json"), "--port", "0"]
-    for option in ("bin_dir", "wsl_distro", "wsl_user"):
-        if value := getattr(args, option):
-            command.append(f"--{option.replace('_', '-')}={value}")
+               "--config", str(root / "workbench.json"), "--port", "0"]
+    if panel:
+        command += ["--demo-url", panel]
+    else:
+        command.append("--with-demo")
+        for option in ("bin_dir", "wsl_distro", "wsl_user"):
+            if value := getattr(args, option):
+                command.append(f"--{option.replace('_', '-')}={value}")
+    return local_service(command, root)
+
+
+def controller(args, root):
+    if not args.attach:
+        return nullcontext()
+    binaries = Path(args.bin_dir) if args.bin_dir else WORKBENCH.parents[1] / "bin"
+    command = [sys.executable, "-u", "-B", str(WORKBENCH.with_name("kerniva-replica-demo.py")),
+               "--port", "0", "--server-bin", binaries / "kerniva-server",
+               "--replica-bin", binaries / "kerniva-replica", "--library", binaries / "libkerniva_engine.so"]
+    return local_service(command, root, panel=True)
+
+
+@contextmanager
+def local_service(command, root, panel=False):
+    name = "Panel" if panel else "Workbench"
     env = {**os.environ, "PYTHONUTF8": "1", "TMPDIR": str(root)}
     lines = queue.Queue()
 
@@ -57,7 +76,7 @@ def workbench(args, root):
         finally:
             lines.put(None)
 
-    with (root / "service.stderr").open("w+", encoding="utf-8") as stderr:
+    with (root / f"{name}.stderr").open("w+", encoding="utf-8") as stderr:
         with subprocess.Popen(command, env=env, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=stderr,
                               text=True, encoding="utf-8") as process:
@@ -67,24 +86,26 @@ def workbench(args, root):
                 try:
                     origin = lines.get(timeout=READINESS_TIMEOUT)
                 except queue.Empty:
-                    raise RuntimeError("Workbench startup timed out") from None
-                require(origin, f"Workbench failed to start (exit status {process.poll()})")
+                    raise RuntimeError(f"{name} startup timed out") from None
+                require(origin, f"{name} failed to start (exit status {process.poll()})")
                 yield origin
             finally:
                 process.stdin.close()
+                if panel and process.poll() is None:
+                    process.terminate()
                 try:
                     process.wait(timeout=STOP_TIMEOUT)
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
-                    raise RuntimeError("Workbench did not stop gracefully") from None
+                    raise RuntimeError(f"{name} did not stop gracefully") from None
                 finally:
                     reader.join(timeout=2)
                 if process.returncode:
                     stderr.seek(0)
                     # The summary stays free of session and marker data.
                     hint = " A startup diagnostic was emitted." if stderr.read(1) else ""
-                    raise RuntimeError(f"Workbench exited with status {process.returncode}.{hint}")
+                    raise RuntimeError(f"{name} exited with status {process.returncode}.{hint}")
 
 
 class API:
@@ -275,15 +296,25 @@ def main():
     parser.add_argument("--wsl-distro", help="Optional WSL distribution (Windows)")
     parser.add_argument("--wsl-user", help="Optional WSL user (Windows)")
     parser.add_argument("--browser", help="Optional Chromium or Edge executable (requires Node.js 22+)")
+    parser.add_argument("--attach", action="store_true", help="Exercise a separate temporary Linux demo panel")
     args = parser.parse_args()
+    if args.attach and not sys.platform.startswith("linux"):
+        parser.error("--attach creates a temporary panel on Linux")
     if os.name != "nt" and (args.wsl_distro or args.wsl_user):
         parser.error("WSL options apply on Windows")
     try:
         with tempfile.TemporaryDirectory(prefix="kerniva-workbench-test-") as tmp:
-            with workbench(args, Path(tmp)) as origin:
-                ports, result = exercise(origin, args.browser)
-            web_port = int(origin.rsplit(":", 1)[1])
-            require(ports_closed([web_port]), "Workbench HTTP listener remained open")
+            root = Path(tmp)
+            with controller(args, root) as panel:
+                with workbench(args, root, panel) as origin:
+                    ports, result = exercise(origin, args.browser)
+                require(ports_closed([int(origin.rsplit(":", 1)[1])]), "Workbench HTTP listener remained open")
+                if panel:
+                    # Detaching must leave the existing services alive and usable.
+                    require(node_ports(API(panel)("status")) == ports, "Attached topology changed on exit")
+                    require(all(not ports_closed([port]) for port in ports), "Detached service stopped")
+                    ports.append(int(panel.rsplit(":", 1)[1]))
+                    result["attachmentPreserved"] = True
             wait_for(lambda: ports_closed(ports, args), "all replication listeners to close", seconds=12)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, KeyError) as error:
         reason = str(error) if isinstance(error, RuntimeError) else type(error).__name__

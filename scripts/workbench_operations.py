@@ -1,16 +1,13 @@
 """Managed replication, its durable activity journal and a client for the local workbench API."""
 
-from contextlib import closing, contextmanager, ExitStack
-import importlib.util
+from contextlib import closing, contextmanager
 import json
 from http.client import HTTPException
 from pathlib import Path
-import socket
 import sqlite3
 import sys
 import tempfile
 import time
-from types import SimpleNamespace
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -140,18 +137,10 @@ def embedded(bin_dir):
     binaries = [(bin_dir / name).resolve() for name in names]
     if not all(p.is_file() for p in binaries):
         raise Problem(400, f"请先构建 Linux 组件或用 --bin-dir 指定包含 {', '.join(names)} 的目录。")
-    spec = importlib.util.spec_from_file_location("kerniva_demo", Path(__file__).with_name("kerniva-replica-demo.py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    from managed_replication import managed_demo
+
     root = Path(tempfile.mkdtemp(prefix="kerniva-workbench-demo-"))
-    with ExitStack() as stack:
-        reservations = [stack.enter_context(socket.socket()) for _ in range(4)]
-        for reservation in reservations:
-            reservation.bind(("127.0.0.1", 0))
-        args = SimpleNamespace(server_bin=binaries[0], replica_bin=binaries[1], library=binaries[2], workbench_url="")
-        demo = module.Demo(root, args, reservations)
-        stack.callback(demo.close)
-        demo.start()
+    with managed_demo(root, *binaries) as demo:
         yield Embedded(demo, root)
 
 

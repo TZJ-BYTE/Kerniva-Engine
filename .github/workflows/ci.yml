@@ -56,6 +56,12 @@ jobs:
       - name: Workbench archive tests
         if: runner.os == 'Linux'
         run: node --test scripts/test_workbench_archive.mjs
+      - name: Managed and attached replication sessions
+        if: runner.os == 'Linux'
+        run: |
+          browser=$(command -v google-chrome)
+          python -B scripts/test_workbench_integration.py --browser "$browser"
+          python -B scripts/test_workbench_integration.py --attach
       - name: Formal models
         if: runner.os == 'Linux'
         run: |

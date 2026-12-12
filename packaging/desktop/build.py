@@ -38,9 +38,9 @@ def build_backend(work):
         "--paths", str(SCRIPTS), "--hidden-import", "workbench_tui",
         "--collect-all", "textual",
     ]
-    # The WSL worker and the Linux demo load these scripts by their filesystem path.
+    # WSL runs the worker with its own Python, so it needs the source modules on disk.
     for source in ("workbench-ui", "replica-demo-ui", "workbench_wsl.py",
-                   "workbench_operations.py", "kerniva-replica-demo.py"):
+                   "workbench_operations.py", "managed_replication.py", "kerniva-replica-demo.py"):
         target = "." if source.endswith(".py") else source
         command.extend(["--add-data", f"{SCRIPTS / source}:{target}"])
     command.append(str(SCRIPTS / "kerniva-workbench.py"))
