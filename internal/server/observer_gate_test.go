@@ -42,9 +42,14 @@ func TestSlowHandlerAllowsIndependentGet(t *testing.T) {
 	}{
 		{"INFO", nil},
 		{"HSET", [][]byte{[]byte("hash"), []byte("field"), []byte("value")}},
+		{"HSET", [][]byte{[]byte("hash"), []byte("a"), []byte("1"), []byte("b"), []byte("2")}},
 		{"HGET", [][]byte{[]byte("hash"), []byte("field")}},
 	} {
-		t.Run(tc.command, func(t *testing.T) {
+		name := tc.command
+		if tc.command == "HSET" && len(tc.args) > 3 {
+			name += "-multi"
+		}
+		t.Run(name, func(t *testing.T) {
 			manager := newExecutionTestManager(t)
 			writer := NewConnectionContext(manager.GetDefaultDB(), nil, nil)
 			peer := NewConnectionContext(manager.GetDefaultDB(), nil, nil)
@@ -86,7 +91,7 @@ func TestSlowHandlerAllowsIndependentGet(t *testing.T) {
 	}
 }
 
-func TestSingleFieldHashWatchAndQueue(t *testing.T) {
+func TestHashWatchAndQueue(t *testing.T) {
 	manager := newExecutionTestManager(t)
 	a := NewConnectionContext(manager.GetDefaultDB(), nil, nil)
 	b := NewConnectionContext(manager.GetDefaultDB(), nil, nil)
@@ -109,4 +114,15 @@ func TestSingleFieldHashWatchAndQueue(t *testing.T) {
 	call(a, "+QUEUED\r\n", "HSET", "hash", "f", "final")
 	call(a, "*2\r\n$4\r\nlive\r\n:0\r\n", "EXEC")
 	call(b, "$5\r\nfinal\r\n", "HGET", "hash", "f")
+	call(a, "+OK\r\n", "WATCH", "hash")
+	call(a, "+OK\r\n", "MULTI")
+	call(a, "+QUEUED\r\n", "HSET", "hash", "f", "stale", "g", "stale")
+	call(b, ":1\r\n", "HSET", "hash", "f", "changed", "g", "tmp", "g", "live")
+	call(a, "*-1\r\n", "EXEC")
+	call(b, "$4\r\nlive\r\n", "HGET", "hash", "g")
+	call(a, "+OK\r\n", "MULTI")
+	call(a, "+QUEUED\r\n", "HSET", "hash", "f", "final", "g", "final")
+	call(b, "$7\r\nchanged\r\n", "HGET", "hash", "f")
+	call(a, "*1\r\n:0\r\n", "EXEC")
+	call(b, "$5\r\nfinal\r\n", "HGET", "hash", "g")
 }

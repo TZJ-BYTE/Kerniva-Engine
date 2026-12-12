@@ -28,7 +28,7 @@ bash kerniva shell
 - Go 常驻分片内存、按库分段日志、原子写批次和绝对 TTL。
 - Rust 独立调度快照、清单原子发布、封存段回收与恢复。
 - 一主两从按逻辑库追赶封存日志，落后时用快照补齐。可通过 `kerniva-replica follow --snapshot-concurrency N` 限制单个副本的快照并发数，默认 `0`。[复制配置与恢复语义](docs/architecture/adr-0003-sealed-log-replication.md)
-- 同步持久化时，普通 `SET` 和符合条件的单字段 `HSET` 可以在等待落盘时放行同一分片的其他键，提交成功后再发布新值。
+- 同步持久化时，普通 `SET` 和符合条件的单字段、多字段 `HSET` 在等待落盘时允许读取同一分片的其他键，提交成功后再发布新值。
 - 配置校验、轮转日志、优雅停止，以及覆盖 Rust 和 Go 的测试脚本。
 
 `COMMAND` 返回命令及子命令信息，当前目录包含 `SELECT` 在内的 164 项。可用 `COMMAND COUNT` 和 `COMMAND GETKEYS` 检查条目数与键位置。具体参数边界见[命令目录回归](internal/server/command_directory_test.go)。
@@ -96,7 +96,9 @@ redis-cli -p 16379 GET sample
 
 在 `sync` 下，`go_log_group_max` 取 0 或 1 时逐请求同步，取 2 到 32 时只合并已经排队的请求。每条请求保留独立提交序号和日志帧，整批同步成功后才确认。省略该字段时，`sync` 默认取 8，`none` 默认取 0。
 
-当 `noeviction`、有足够临时预算、哈希已驻留且没有 TTL 时，单字段 `HSET` 在私有副本上更新并等待日志提交。此时同键的 `HGET` 等待提交或回滚，无关的普通读取可以继续。新建哈希、多字段写入和预算不足等情况沿用原有独占路径。事务、脚本和快照仍可能让读写排队。临时预留也会计入 `INFO` 的内存读数。
+启用 Go 日志和 `noeviction` 后，如果哈希已驻留、没有 TTL 且临时预算充足，`HSET` 会在私有副本上按参数顺序更新全部字段，一次提交。同一字段重复出现时只按首次新增计数，最后一个值生效。同键的 `HGET` 等待提交或回滚，无关的普通读取可以继续。[多字段写入与慢落盘对照](docs/verification/hash-commit-isolation.md)
+
+临时内存按所有输入字段保守预留，计入 `INFO` 的内存读数。新建哈希、带 TTL 的哈希和预算不足的写入仍走数据库独占路径。事务、脚本和快照也可能让读写排队。
 
 ## 整体框架
 
@@ -215,7 +217,7 @@ python -B scripts/golog_soak.py --server bin/kerniva-server.exe --library bin/ke
 
 Linux 使用 `bin/kerniva-server` 和 `bin/libkerniva_engine.so`，macOS 的库为 `bin/libkerniva_engine.dylib`。把 `--network` 改为 `gnet` 即可切换网络入口。
 
-[长稳脚本](scripts/golog_soak.py)在新建的临时目录启动单独的回环实例，交替向两个库写入字符串和哈希，并从各自的另一条连接读回。`--crash-restart` 只会强制终止脚本自己启动的进程，再从同一日志目录恢复，核对提交序号和各键或字段的末值。每次运行结束后移除临时数据。摘要写入输出目录的 `summary.json`。
+[长稳脚本](scripts/golog_soak.py)在新建的临时目录启动单独的回环实例，交替向两个库写入字符串和哈希，并从各自的另一条连接读回。哈希写入交替覆盖单字段和包含重复字段的多字段请求。`--crash-restart` 只会强制终止脚本自己启动的进程，再从同一日志目录恢复，核对提交序号和各键或字段的末值。每次运行结束后移除临时数据。摘要写入输出目录的 `summary.json`，其中 `multi_hset` 记录已确认的多字段请求数（出现后才计入）。
 
 默认每秒计划 5 次写入，落后时跳过错过的时隙。检查 `missed_slots`、`slow_calls` 和 `peak_wal_bytes` 判断实际负载。默认每 30 秒采样，日志超过 128 MiB 时在采样点中止，可用 `--wal-mib` 调整。慢请求会记录，回复错误、超时或恢复不符会使脚本失败。此检查覆盖进程退出和重启，未模拟整机断电。
 

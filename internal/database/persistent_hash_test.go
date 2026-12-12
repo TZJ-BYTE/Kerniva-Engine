@@ -3,6 +3,7 @@ package database
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,6 +12,15 @@ import (
 )
 
 func TestPersistentHashCommitIsolation(t *testing.T) {
+	t.Run("single", func(t *testing.T) {
+		testPersistentHashCommitIsolation(t, []string{"f"}, []string{"new"}, 0)
+	})
+	t.Run("multi", func(t *testing.T) {
+		testPersistentHashCommitIsolation(t, []string{"f", "g", "g"}, []string{"new", "tmp", "last"}, 1)
+	})
+}
+
+func testPersistentHashCommitIsolation(t *testing.T, fields, values []string, wantAdded int64) {
 	db, _ := persistentTestDB(t, 1<<20)
 	const key = "hash"
 	other := samePersistentShard(key)
@@ -21,13 +31,14 @@ func TestPersistentHashCommitIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	version := watchKeyForTest(t, db, key)
+	sequence := db.goLog.Stats().LastSequence
 	changed := db.ChangeChannel()
 	barrier := blockPersistentKey(t, db, key, nil)
 	write := make(chan error, 1)
 	go func() {
-		n, err := db.HSetMany(key, []string{"f"}, []string{"new"})
-		if err == nil && n != 0 {
-			err = fmt.Errorf("overwriting field created %d", n)
+		n, err := db.HSetMany(key, fields, values)
+		if err == nil && n != wantAdded {
+			err = fmt.Errorf("created %d, want %d", n, wantAdded)
 		}
 		write <- err
 	}()
@@ -67,12 +78,26 @@ func TestPersistentHashCommitIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitPersistentSignal(t, changed)
-	if db.KeyVersion(key) != version+1 || db.pendingMemory.Load() != 0 {
+	if db.KeyVersion(key) != version+1 || db.pendingMemory.Load() != 0 || db.goLog.Stats().LastSequence != sequence+1 {
 		t.Fatal("incorrect published state")
+	}
+	if wantAdded == 1 {
+		if v, found, err := db.HGet(key, "g"); err != nil || !found || v != "last" {
+			t.Fatalf("duplicate field = %q, %v, %v", v, found, err)
+		}
 	}
 }
 
 func TestPersistentHashFailedCommit(t *testing.T) {
+	t.Run("single", func(t *testing.T) {
+		testPersistentHashFailedCommit(t, []string{"added"}, []string{"never"})
+	})
+	t.Run("multi", func(t *testing.T) {
+		testPersistentHashFailedCommit(t, []string{"added", "existing", "added"}, []string{"tmp", strings.Repeat("x", 4096), "never"})
+	})
+}
+
+func testPersistentHashFailedCommit(t *testing.T, fields, values []string) {
 	db, cfg := openGroupedGoLogTestDB(t, 1<<20)
 	const key = "hash"
 	other := samePersistentShard(key)
@@ -88,15 +113,19 @@ func TestPersistentHashFailedCommit(t *testing.T) {
 	barrier := blockPersistentKey(t, db, key, failure)
 	write := make(chan error, 1)
 	go func() {
-		n, err := db.HSetMany(key, []string{"added"}, []string{"never"})
+		n, err := db.HSetMany(key, fields, values)
 		if n != 0 {
 			err = fmt.Errorf("failed HSET reported %d new fields", n)
 		}
 		write <- err
 	}()
 	waitPersistentSignal(t, barrier.entered)
-	if reserved := db.pendingMemory.Load(); reserved <= 0 || atomic.LoadInt64(&db.usedMemory) != memory+reserved || memory+reserved > db.maxMemory {
-		t.Fatal("incorrect reservation")
+	var inputs int64
+	for i, field := range fields {
+		inputs += int64(len(field) + len(values[i]) + datastruct.HashFieldOverhead)
+	}
+	if reserved := db.pendingMemory.Load(); reserved < inputs || atomic.LoadInt64(&db.usedMemory) != memory+reserved || memory+reserved > db.maxMemory {
+		t.Fatalf("reserved %d for a batch with %d bytes of inputs", reserved, inputs)
 	}
 	concurrent := make(chan error, 1)
 	go func() { concurrent <- db.SetStringBytes([]byte(other), []byte("new")) }()
@@ -150,7 +179,9 @@ func TestPersistentHashOrderedWrites(t *testing.T) {
 	first, second := make(chan error, 1), make(chan error, 1)
 	field, value := []byte("new"), []byte("a\x00b")
 	go func() {
-		n, err := db.HSet(key, bytesToString(field), bytesToString(value))
+		n, err := db.HSetMany(key,
+			[]string{"old", "new", bytesToString(field)},
+			[]string{"updated", "tmp", bytesToString(value)})
 		if err == nil && n != 1 {
 			err = fmt.Errorf("created = %d", n)
 		}
@@ -216,9 +247,15 @@ func TestPersistentHashFallback(t *testing.T) {
 	if n, err := db.HSet("h", "f", "two"); n != 0 || err != nil {
 		t.Fatalf("exact budget: %d %v", n, err)
 	}
+	if n, err := db.HSetMany("h", []string{"f", "f"}, []string{"temporary", "two"}); n != 0 || err != nil {
+		t.Fatalf("duplicate fields at exact budget: %d %v", n, err)
+	}
 	version, seq := watchKeyForTest(t, db, "h"), db.goLog.Stats().LastSequence
 	if n, err := db.HSetMany("h", []string{"missing"}, []string{"x"}); n != 0 || err == nil {
 		t.Fatalf("over budget: %d %v", n, err)
+	}
+	if n, err := db.HSetMany("h", []string{"f", "missing"}, []string{"bad", "x"}); n != 0 || err == nil {
+		t.Fatalf("partial update over budget: %d %v", n, err)
 	}
 	if db.KeyVersion("h") != version || db.usedMemory != db.maxMemory || db.pendingMemory.Load() != 0 || db.goLog.Stats().LastSequence != seq {
 		t.Fatal("OOM changed state")
@@ -230,6 +267,9 @@ func TestPersistentHashFallback(t *testing.T) {
 	expiry := expireKeyForTest(t, db, "h", time.Hour)
 	if n, err := db.HSet("h", "new", "value"); n != 1 || err != nil {
 		t.Fatalf("add to TTL hash: %d %v", n, err)
+	}
+	if n, err := db.HSetMany("h", []string{"new", "extra"}, []string{"change", ""}); n != 1 || err != nil {
+		t.Fatalf("batch update to TTL hash: %d %v", n, err)
 	}
 	if got, ok := db.GetExpireTime("h"); !ok || got != expiry {
 		t.Fatalf("expiry = %d %v", got, ok)

@@ -15,8 +15,8 @@ import (
 )
 
 func (db *Database) hSetFields(key string, fields, values []string, countBeforeEviction bool) (int64, error) {
-	if len(fields) == 1 && db.hasPersistence() {
-		created, handled, err := db.setPersistentHashField(key, fields, values)
+	if db.hasPersistence() {
+		created, handled, err := db.setPersistentHashFields(key, fields, values)
 		if handled {
 			if countBeforeEviction && err != nil {
 				return 0, err
@@ -32,9 +32,9 @@ func (db *Database) hSetFields(key string, fields, values []string, countBeforeE
 	return db.hSetFieldsOperationLocked(key, fields, values, countBeforeEviction)
 }
 
-// setPersistentHashField runs under the same key and lifecycle locks as SET.
+// setPersistentHashFields runs under the same key and lifecycle locks as SET.
 // Only resident, non-expiring hashes qualify. Never mutate the published map.
-func (db *Database) setPersistentHashField(key string, fields, values []string) (int64, bool, error) {
+func (db *Database) setPersistentHashFields(key string, fields, values []string) (int64, bool, error) {
 	stripe := db.beginSetOperation(key)
 	defer db.endKeyOperation(stripe, true)
 	if stripe == nil {
@@ -54,10 +54,14 @@ func (db *Database) setPersistentHashField(key string, fields, values []string) 
 	if !ok || h == nil {
 		return 0, false, nil
 	}
-	// Budget the new map as if inserting a field. The resident estimate
-	// includes 32 bytes per entry, enough for both V3 length prefixes and
-	// the scratch slice of sorted string keys used while encoding.
-	size := previous.ApproximateSize() + int64(len(fields[0])) + int64(len(values[0])) + datastruct.HashFieldOverhead
+	// Bound the private map and twice its size for encoding before multiplying.
+	// The per-field overhead covers V3 lengths and the sorted key slice.
+	base := previous.ApproximateSize()
+	growth, fits := hashWriteBound(fields, values, (db.maxMemory-int64(len(key)))/3-base)
+	if !fits {
+		return 0, false, nil
+	}
+	size := base + growth
 	reservation := int64(len(key)) + size + max(int64(128), 2*size)
 	var created int64
 	handled, err := db.commitPersistentValue(key, reservation, nil, func() (*datastruct.DataValue, int64) {
@@ -93,20 +97,27 @@ func (db *Database) hSetFieldsOperationLocked(key string, fields, values []strin
 }
 
 func hashWriteFits(h *datastruct.Hash, fields, values []string, room int64) bool {
-	// Charge each occurrence as new. Subtract within the available budget
-	// before adding lengths, so even an oversized request cannot overflow.
+	_, fits := hashWriteBound(fields, values, room)
+	if fits || len(fields) != 1 {
+		return fits
+	}
+	// An in-place replacement only needs room for its net growth.
+	old, found := h.Data[fields[0]]
+	return found && int64(len(values[0]))-int64(len(old)) <= room
+}
+
+// Charge each occurrence as new, including duplicates. Only add lengths
+// after checking the remaining budget so an oversized batch cannot overflow.
+func hashWriteBound(fields, values []string, budget int64) (int64, bool) {
+	room := budget
 	for i, field := range fields {
 		fieldBytes, valueBytes := int64(len(field)), int64(len(values[i]))
 		if fieldBytes > room || valueBytes > room-fieldBytes-datastruct.HashFieldOverhead {
-			if len(fields) == 1 {
-				old, found := h.Data[field]
-				return found && valueBytes-int64(len(old)) <= room
-			}
-			return false
+			return 0, false
 		}
 		room -= fieldBytes + valueBytes + datastruct.HashFieldOverhead
 	}
-	return true
+	return budget - room, true
 }
 
 func writeHashFields(h *datastruct.Hash, fields, values []string) (created, delta int64) {

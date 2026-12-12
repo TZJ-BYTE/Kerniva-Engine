@@ -29,7 +29,7 @@ class SoakTests(unittest.TestCase):
                 ])
 
     def test_bad_ack_does_not_advance_model(self):
-        for seq, reply, verb in [(0, None, "SET"), (1, 0, "HSET")]:
+        for seq, reply, verb in [(0, None, "SET"), (1, 0, "HSET"), (3, 1, "HSET"), (3, 3, "HSET")]:
             with self.subTest(verb=verb):
                 model, report = [{}, {}], dict(confirmed=[seq, seq])
                 read = Mock()
@@ -38,6 +38,19 @@ class SoakTests(unittest.TestCase):
                 self.assertEqual(report["confirmed"], [seq, seq])
                 self.assertEqual(model, [{}, {}])
                 read.assert_not_called()
+
+    def test_multi_hset_advances_once_and_checks_both_fields(self):
+        model, report = [{}, {}], dict(confirmed=[3, 3])
+        write = Mock(return_value=2)
+        read = Mock(side_effect=["0/4", "rotation/0/4"])
+        soak.write_read([(write, read)], model, report)
+        write.assert_called_once_with("HSET", "h", "0", "temporary", "last-rotation", "rotation/0/4", "0", "0/4")
+        self.assertEqual(report["confirmed"], [4, 3])
+        self.assertEqual(report["multi_hset"], 1)
+        self.assertEqual(model[0], {("HGET", "h", "0"): "0/4", ("HGET", "h", "last-rotation"): "rotation/0/4"})
+        read.side_effect = ["0/4", None]
+        with self.assertRaisesRegex(soak.Failure, "db0 .*mismatch"):
+            soak.verify([(None, read)], model)
 
     def test_recovery_rejects_stale_or_missing_field_in_second_db(self):
         query = ("HGET", "h", "hot")

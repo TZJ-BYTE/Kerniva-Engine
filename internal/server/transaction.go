@@ -24,7 +24,7 @@ func dispatchCommand(dst []byte, ctx *ConnectionContext, manager *database.DBMan
 	// HGET waiting for a pending HSET must not block other databases.
 	hotKey := ((cmd == "GET" || cmd == "INCR") && len(args) == 1) ||
 		((cmd == "SET" || cmd == "HGET") && len(args) == 2) ||
-		(cmd == "HSET" && len(args) == 3)
+		(cmd == "HSET" && len(args) >= 3 && len(args)%2 == 1)
 	// PING only builds a reply, SELECT changes the connection, and INFO
 	// samples counters under the database's own locks. They can share the
 	// execution gate with a durable write without stalling unrelated GETs.

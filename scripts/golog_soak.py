@@ -150,12 +150,25 @@ def write_read(clients, model, report):
     if seq % 2:
         query = ("GET", "s:" + slot)
         check(write("SET", query[1], value) == "OK", f"db{db} SET failed")
+        updates = {query: value}
     else:
         query = ("HGET", "h", slot)
-        check(write("HSET", "h", slot, value) == int(query not in model[db]), f"db{db} HSET count")
+        updates = {query: value}
+        fields = (slot, value)
+        if slot != "hot":
+            # Rotate a field and update a companion in one frame. The duplicate
+            # must only count once and its last value must survive recovery.
+            marker = "rotation/" + value
+            fields = (slot, "temporary", "last-rotation", marker, slot, value)
+            updates[("HGET", "h", "last-rotation")] = marker
+        added = sum(q not in model[db] for q in updates)
+        check(write("HSET", "h", *fields) == added, f"db{db} HSET count")
+        if len(updates) > 1:
+            report["multi_hset"] = report.get("multi_hset", 0) + 1
     report["confirmed"][db] = seq
-    model[db][query] = value
-    check(read(*query) == value, f"db{db} {query[0]} mismatch at {seq}")
+    model[db].update(updates)
+    for query, expected in updates.items():
+        check(read(*query) == expected, f"db{db} {query[0]} mismatch at {seq}")
 
 
 def verify(clients, model):
