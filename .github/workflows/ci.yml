@@ -32,12 +32,23 @@ jobs:
           $env:CGO_ENABLED = "1"
           ./scripts/test.ps1 -Race
       - uses: actions/setup-python@v5
-        if: runner.os == 'Linux' || runner.os == 'Windows'
         with:
           python-version: '3.12'
       - name: Python standard-library tests
-        if: runner.os == 'Linux' || runner.os == 'Windows'
         run: python -B -S -m unittest discover -s scripts -p "test_*.py" -v
+      - name: Verify acknowledged writes after process termination
+        shell: bash
+        run: |
+          server=bin/kerniva-server
+          case "$RUNNER_OS" in
+            Windows) server+=.exe; library=bin/kerniva_engine.dll ;;
+            macOS) library=bin/libkerniva_engine.dylib ;;
+            Linux) library=bin/libkerniva_engine.so ;;
+          esac
+          for network in std gnet; do
+            python -B scripts/golog_soak.py --server "$server" --library "$library" \
+              --out "logs/soak-$network" --network "$network" --duration 4 --crash-restart
+          done
       - uses: actions/setup-node@v4
         if: runner.os == 'Linux'
         with:

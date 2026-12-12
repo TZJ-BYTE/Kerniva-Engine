@@ -205,6 +205,20 @@ uv run --isolated --with z3-solver==5.5.0 python -B tests/formal/stream_window.p
 uv run --isolated --with z3-solver==5.5.0 python -B tests/formal/zrange.py
 ~~~
 
+### 验证强制停止后的读回
+
+先完成本机构建。在 Windows 可用下列命令跑一小时，结果目录必须尚不存在。
+
+~~~powershell
+python -B scripts/golog_soak.py --server bin/kerniva-server.exe --library bin/kerniva_engine.dll --network std --duration 3600 --rate 5 --crash-restart --out logs/soak-01
+~~~
+
+Linux 使用 `bin/kerniva-server` 和 `bin/libkerniva_engine.so`，macOS 的库为 `bin/libkerniva_engine.dylib`。把 `--network` 改为 `gnet` 即可切换网络入口。
+
+[长稳脚本](scripts/golog_soak.py)在新建的临时目录启动单独的回环实例，交替向两个库写入字符串和哈希，并从各自的另一条连接读回。`--crash-restart` 只会强制终止脚本自己启动的进程，再从同一日志目录恢复，核对提交序号和各键或字段的末值。每次运行结束后移除临时数据。摘要写入输出目录的 `summary.json`。
+
+默认每秒计划 5 次写入，落后时跳过错过的时隙。检查 `missed_slots`、`slow_calls` 和 `peak_wal_bytes` 判断实际负载。默认每 30 秒采样，日志超过 128 MiB 时在采样点中止，可用 `--wal-mib` 调整。慢请求会记录，回复错误、超时或恢复不符会使脚本失败。此检查覆盖进程退出和重启，未模拟整机断电。
+
 脚本依次运行 Rust 测试、构建 release 动态库和 Go 二进制，再运行 Go 测试。原生库缺失或任一步失败会使脚本失败。原生持久化回归使用临时目录。
 
 从 WSL 的 ext4 仓库执行 `bash scripts/golog-unattended.sh --profile formal --redis-rewrite`，可依次跑正确性门禁、Redis 对照、后台维护和恢复测试。
