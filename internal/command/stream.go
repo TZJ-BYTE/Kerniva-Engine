@@ -2,8 +2,10 @@ package command
 
 import (
 	"errors"
+	"math"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/TZJ-BYTE/Kerniva/internal/database"
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
@@ -161,14 +163,6 @@ func (c *XTrimCommand) Execute(db *database.Database, args [][]byte) *protocol.R
 	return protocol.MakeInteger(removed)
 }
 
-func byteArgsToStrings(args [][]byte) []string {
-	out := make([]string, len(args))
-	for i := range args {
-		out[i] = argString(args, i)
-	}
-	return out
-}
-
 func makeStreamEntriesResponse(entries []datastruct.StreamEntry) *protocol.Response {
 	items := make([]*protocol.Response, 0, len(entries))
 	for i := range entries {
@@ -185,107 +179,148 @@ func makeStreamEntriesResponse(entries []datastruct.StreamEntry) *protocol.Respo
 type XReadCommand struct{}
 
 func (c *XReadCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
-	count, blockMs, keys, ids, err := parseXReadArgs(args)
-	if err != nil {
-		return protocol.MakeError(err)
-	}
-	_ = blockMs // Blocking is handled in server layer via XReadBlockingResult
+	return executeStreamRead(db, args, false)
+}
 
-	results, err := db.XRead(keys, ids, count)
+// StreamReadRequest holds the parsed arguments for one immediate stream read.
+type StreamReadRequest struct {
+	Keys, IDs       []string
+	BlockMillis     int64 // -1 when omitted, 0 for an unlimited wait
+	count           int
+	group, consumer string
+	grouped, noAck  bool
+}
+
+// ParseBlockingStreamRead owns the arguments and bounds BLOCK for conversion to time.Duration.
+func ParseBlockingStreamRead(args [][]byte, grouped bool) (StreamReadRequest, error) {
+	return parseStreamRead(args, grouped, math.MaxInt64/int64(time.Millisecond), protocol.BytesToStringCopy)
+}
+
+func parseStreamRead(args [][]byte, grouped bool, maxBlockMillis int64, readString func([]byte) string) (StreamReadRequest, error) {
+	req := StreamReadRequest{count: -1, BlockMillis: -1, grouped: grouped}
+	if grouped {
+		if len(args) < 5 {
+			return StreamReadRequest{}, errors.New("ERR wrong number of arguments for 'xreadgroup' command")
+		}
+		if !equalsIgnoreCase(args[0], []byte("GROUP")) {
+			return StreamReadRequest{}, errors.New("ERR syntax error")
+		}
+		req.group, req.consumer = readString(args[1]), readString(args[2])
+		args = args[3:]
+	}
+	for len(args) > 0 {
+		switch strings.ToUpper(protocol.BytesToString(args[0])) {
+		case "COUNT":
+			if len(args) < 2 {
+				return StreamReadRequest{}, errors.New("ERR syntax error")
+			}
+			n, err := strconv.Atoi(protocol.BytesToString(args[1]))
+			if err != nil || n <= 0 {
+				return StreamReadRequest{}, errors.New("ERR value is not an integer or out of range")
+			}
+			req.count = n
+			args = args[2:]
+		case "BLOCK":
+			if len(args) < 2 {
+				return StreamReadRequest{}, errors.New("ERR syntax error")
+			}
+			n, err := strconv.ParseInt(protocol.BytesToString(args[1]), 10, 64)
+			if err != nil || n < 0 || n > maxBlockMillis {
+				return StreamReadRequest{}, errors.New("ERR timeout is not a float or out of range")
+			}
+			req.BlockMillis = n
+			args = args[2:]
+		case "NOACK":
+			if !grouped {
+				return StreamReadRequest{}, errors.New("ERR syntax error")
+			}
+			req.noAck = true
+			args = args[1:]
+		case "STREAMS":
+			args = args[1:]
+			if grouped && len(args) != 2 {
+				return StreamReadRequest{}, errors.New("ERR Unbalanced XREADGROUP list of streams: for each stream key an ID or '>' must be specified")
+			}
+			if len(args) == 0 || len(args)%2 != 0 {
+				return StreamReadRequest{}, errors.New("ERR Unbalanced XREAD list of streams: for each stream key an ID or '$' must be specified")
+			}
+			n := len(args) / 2
+			req.Keys, req.IDs = make([]string, n), make([]string, n)
+			for i := range req.Keys {
+				req.Keys[i], req.IDs[i] = readString(args[i]), readString(args[n+i])
+			}
+			return req, nil
+		default:
+			return StreamReadRequest{}, errors.New("ERR syntax error")
+		}
+	}
+	return StreamReadRequest{}, errors.New("ERR syntax error")
+}
+
+func executeStreamRead(db *database.Database, args [][]byte, grouped bool) *protocol.Response {
+	req, err := parseStreamRead(args, grouped, math.MaxInt64, protocol.BytesToString)
 	if err != nil {
 		return protocol.MakeError(err)
 	}
-	if len(results) == 0 {
+	// Registry callers use an immediate read, with "$" starting at the beginning.
+	if !grouped {
+		for i, id := range req.IDs {
+			if id == "$" {
+				req.IDs[i] = "0-0"
+			}
+		}
+	}
+	resp, err := req.Read(db, false)
+	if err != nil {
+		return protocol.MakeError(err)
+	}
+	if resp == nil {
 		return protocol.MakeNull()
 	}
-	return makeXReadResponse(results)
+	return resp
 }
 
-// XReadBlockingResult 从 DB 层非阻塞读取（供 server 层轮询）
-type XReadBlockingResult struct {
-	Count   int
-	Keys    []string
-	IDs     []string
-	BlockMs int64
-}
-
-func parseXReadArgs(args [][]byte) (count int, blockMs int64, keys []string, ids []string, err error) {
-	count = -1
-	blockMs = -1
-	i := 0
-	for i < len(args) {
-		switch strings.ToUpper(argString(args, i)) {
-		case "COUNT":
-			if i+1 >= len(args) {
-				return 0, 0, nil, nil, errors.New("ERR syntax error")
-			}
-			i++
-			n, parseErr := strconv.Atoi(argString(args, i))
-			if parseErr != nil || n <= 0 {
-				return 0, 0, nil, nil, errors.New("ERR value is not an integer or out of range")
-			}
-			count = n
-			i++
-		case "BLOCK":
-			if i+1 >= len(args) {
-				return 0, 0, nil, nil, errors.New("ERR syntax error")
-			}
-			i++
-			n, parseErr := strconv.ParseInt(argString(args, i), 10, 64)
-			if parseErr != nil || n < 0 {
-				return 0, 0, nil, nil, errors.New("ERR timeout is not a float or out of range")
-			}
-			blockMs = n
-			i++
-		default:
-			goto parsedOptions
+// Read attempts the operation once. A nil response means no entries are available.
+func (req StreamReadRequest) Read(db *database.Database, retry bool) (*protocol.Response, error) {
+	if req.grouped {
+		key := req.Keys[0]
+		entries, err := db.XReadGroupAttempt(req.group, req.consumer, key, req.IDs[0], req.count, req.noAck, retry)
+		if err != nil || len(entries) == 0 {
+			return nil, err
 		}
+		return makeStreamReadResponse([]database.XReadResult{{Key: key, Entries: entries}}, true), nil
 	}
-
-parsedOptions:
-	if i >= len(args) || strings.ToUpper(argString(args, i)) != "STREAMS" {
-		return 0, 0, nil, nil, errors.New("ERR syntax error")
+	results, err := db.XRead(req.Keys, req.IDs, req.count)
+	if err != nil || len(results) == 0 {
+		return nil, err
 	}
-	i++
-	remaining := len(args) - i
-	if remaining == 0 || remaining%2 != 0 {
-		return 0, 0, nil, nil, errors.New("ERR Unbalanced XREAD list of streams: for each stream key an ID or '$' must be specified")
-	}
-	n := remaining / 2
-	keys = make([]string, 0, n)
-	ids = make([]string, 0, n)
-	for j := 0; j < n; j++ {
-		keys = append(keys, argString(args, i+j))
-	}
-	for j := 0; j < n; j++ {
-		id := argString(args, i+n+j)
-		if id == "$" {
-			id = "0-0"
-		}
-		ids = append(ids, id)
-	}
-	return count, blockMs, keys, ids, nil
+	return makeStreamReadResponse(results, false), nil
 }
 
-func makeXReadResponse(results []database.XReadResult) *protocol.Response {
+func makeStreamReadResponse(results []database.XReadResult, grouped bool) *protocol.Response {
 	items := make([]*protocol.Response, 0, len(results))
-	for _, r := range results {
-		entryItems := make([]*protocol.Response, 0, len(r.Entries))
-		for _, entry := range r.Entries {
-			fields := make([]*protocol.Response, 0, len(entry.Fields)+2)
-			fields = append(fields, protocol.MakeBulkString(entry.ID))
-			fieldVals := make([]*protocol.Response, 0, len(entry.Fields))
-			for _, f := range entry.Fields {
-				fieldVals = append(fieldVals, protocol.MakeBulkString(f))
+	for _, result := range results {
+		entries := make([]*protocol.Response, 0, len(result.Entries))
+		for _, entry := range result.Entries {
+			var fields *protocol.Response
+			if grouped && entry.Fields == nil {
+				fields = protocol.MakeNullArray()
+			} else {
+				values := make([]*protocol.Response, 0, len(entry.Fields))
+				for _, field := range entry.Fields {
+					values = append(values, protocol.MakeBulkString(field))
+				}
+				fields = protocol.MakeArrayResponses(values)
 			}
-			fields = append(fields, protocol.MakeArrayResponses(fieldVals))
-			entryItems = append(entryItems, protocol.MakeArrayResponses(fields))
+			entries = append(entries, protocol.MakeArrayResponses([]*protocol.Response{
+				protocol.MakeBulkString(entry.ID),
+				fields,
+			}))
 		}
-		streamItem := protocol.MakeArrayResponses([]*protocol.Response{
-			protocol.MakeBulkString(r.Key),
-			protocol.MakeArrayResponses(entryItems),
-		})
-		items = append(items, streamItem)
+		items = append(items, protocol.MakeArrayResponses([]*protocol.Response{
+			protocol.MakeBulkString(result.Key),
+			protocol.MakeArrayResponses(entries),
+		}))
 	}
 	return protocol.MakeArrayResponses(items)
 }
@@ -354,117 +389,7 @@ func (c *XGroupCommand) Execute(db *database.Database, args [][]byte) *protocol.
 type XReadGroupCommand struct{}
 
 func (c *XReadGroupCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
-	groupName, consumerName, count, blockMs, key, id, noAck, err := parseXReadGroupArgs(args)
-	if err != nil {
-		return protocol.MakeError(err)
-	}
-	_ = blockMs
-
-	entries, err := db.XReadGroup(groupName, consumerName, key, id, count, blockMs, noAck)
-	if err != nil {
-		return protocol.MakeError(err)
-	}
-	if entries == nil || len(entries) == 0 {
-		return protocol.MakeNull()
-	}
-	return makeXReadGroupResponse(key, entries)
-}
-
-func parseXReadGroupArgs(args [][]byte) (groupName string, consumerName string, count int, blockMs int64, key string, id string, noAck bool, err error) {
-	if len(args) < 5 {
-		return "", "", 0, 0, "", "", false, errors.New("ERR wrong number of arguments for 'xreadgroup' command")
-	}
-
-	i := 0
-	// GROUP <group> <consumer>
-	if strings.ToUpper(argString(args, i)) != "GROUP" {
-		return "", "", 0, 0, "", "", false, errors.New("ERR syntax error")
-	}
-	i++
-	if i >= len(args) {
-		return "", "", 0, 0, "", "", false, errors.New("ERR syntax error")
-	}
-	groupName = argString(args, i)
-	i++
-	if i >= len(args) {
-		return "", "", 0, 0, "", "", false, errors.New("ERR syntax error")
-	}
-	consumerName = argString(args, i)
-	i++
-
-	count = -1
-	blockMs = -1
-	noAck = false
-
-	for i < len(args) {
-		switch strings.ToUpper(argString(args, i)) {
-		case "COUNT":
-			if i+1 >= len(args) {
-				return "", "", 0, 0, "", "", false, errors.New("ERR syntax error")
-			}
-			i++
-			n, parseErr := strconv.Atoi(argString(args, i))
-			if parseErr != nil || n <= 0 {
-				return "", "", 0, 0, "", "", false, errors.New("ERR value is not an integer or out of range")
-			}
-			count = n
-			i++
-		case "BLOCK":
-			if i+1 >= len(args) {
-				return "", "", 0, 0, "", "", false, errors.New("ERR syntax error")
-			}
-			i++
-			n, parseErr := strconv.ParseInt(argString(args, i), 10, 64)
-			if parseErr != nil || n < 0 {
-				return "", "", 0, 0, "", "", false, errors.New("ERR timeout is not a float or out of range")
-			}
-			blockMs = n
-			i++
-		case "NOACK":
-			noAck = true
-			i++
-		case "STREAMS":
-			goto parsedStreams
-		default:
-			return "", "", 0, 0, "", "", false, errors.New("ERR syntax error")
-		}
-	}
-
-parsedStreams:
-	if i >= len(args) || strings.ToUpper(argString(args, i)) != "STREAMS" {
-		return "", "", 0, 0, "", "", false, errors.New("ERR syntax error")
-	}
-	i++
-	remaining := len(args) - i
-	if remaining != 2 {
-		return "", "", 0, 0, "", "", false, errors.New("ERR Unbalanced XREADGROUP list of streams: for each stream key an ID or '>' must be specified")
-	}
-	key = argString(args, i)
-	id = argString(args, i+1)
-
-	return groupName, consumerName, count, blockMs, key, id, noAck, nil
-}
-
-func makeXReadGroupResponse(key string, entries []datastruct.StreamEntry) *protocol.Response {
-	entryItems := make([]*protocol.Response, 0, len(entries))
-	for _, entry := range entries {
-		fields := make([]*protocol.Response, 0, len(entry.Fields)+2)
-		fields = append(fields, protocol.MakeBulkString(entry.ID))
-		fieldVals := make([]*protocol.Response, 0, len(entry.Fields))
-		for _, f := range entry.Fields {
-			fieldVals = append(fieldVals, protocol.MakeBulkString(f))
-		}
-		if entry.Fields == nil {
-			fields = append(fields, protocol.MakeNullArray())
-		} else {
-			fields = append(fields, protocol.MakeArrayResponses(fieldVals))
-		}
-		entryItems = append(entryItems, protocol.MakeArrayResponses(fields))
-	}
-	return protocol.MakeArrayResponses([]*protocol.Response{protocol.MakeArrayResponses([]*protocol.Response{
-		protocol.MakeBulkString(key),
-		protocol.MakeArrayResponses(entryItems),
-	})})
+	return executeStreamRead(db, args, true)
 }
 
 // XAckCommand XACK 命令

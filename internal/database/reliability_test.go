@@ -38,19 +38,25 @@ func TestFailedCommitRestoresCacheAndVersions(t *testing.T) {
 	if err := db.SetStringBytes([]byte("a"), []byte("old")); err != nil {
 		t.Fatal(err)
 	}
+	other := differentPersistentShard("a")
 	version := watchKeyForTest(t, db, "a")
+	otherVersion := watchKeyForTest(t, db, other)
+	before := atomic.LoadInt64(&db.usedMemory)
 	epoch := db.ModEpoch()
 	if err := db.goLog.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.MSetStringBytes([][]byte{[]byte("a"), []byte("new"), []byte("b"), []byte("new")}); err == nil {
+	if err := db.MSetStringBytes([][]byte{[]byte("a"), []byte("new"), []byte(other), []byte("new"), []byte("a"), []byte("last")}); err == nil {
 		t.Fatal("closed engine accepted batch")
 	}
 	requireString(t, db, "a", "old")
-	if db.KeyVersion("a") != version {
+	if db.KeyVersion("a") != version || db.KeyVersion(other) != otherVersion {
 		t.Fatal("failed commit changed WATCH version")
 	}
-	if db.shards[getShardIndex("b")].data["b"] != nil {
+	if atomic.LoadInt64(&db.usedMemory) != before {
+		t.Fatal("failed commit changed the memory charge")
+	}
+	if db.shards[getShardIndex(other)].data[other] != nil {
 		t.Fatal("failed commit published new key")
 	}
 	if err := db.Clear(); err == nil {
@@ -254,6 +260,40 @@ func TestEvictionPreservesAcceptedWriteAndRollsBackOversizedBatch(t *testing.T) 
 		t.Fatal("oversized batch partially visible")
 	}
 	requireString(t, db, "new", "01234567890123456789012345678901")
+}
+
+func TestLRUEvictionUsesMostRecentAccess(t *testing.T) {
+	// With both keys in one shard, every sampled eviction compares both keys.
+	recent := "read-again"
+	var stale string
+	for i := 0; ; i++ {
+		stale = fmt.Sprintf("stale-%d", i)
+		if getShardIndex(stale) == getShardIndex(recent) {
+			break
+		}
+	}
+	db, err := NewDatabaseWithConfig(0, &DatabaseConfig{MaxMemoryPolicy: "allkeys-lru"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, key := range []string{recent, stale} {
+		if err := db.SetStringBytes([]byte(key), []byte(key)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	shard := db.getShard(recent)
+	shard.lock.Lock()
+	shard.data[recent].LastAccessedAt = 1
+	shard.data[stale].LastAccessedAt = 2
+	shard.lock.Unlock()
+	if values := db.MGetStrings([][]byte{[]byte(recent)}); len(values) != 1 || values[0] != recent {
+		t.Fatalf("MGET returned %q", values)
+	}
+	if !db.evictOneKey() || db.Exists(stale) || !db.Exists(recent) {
+		t.Fatal("LRU did not evict the older access")
+	}
 }
 
 func TestWatchVersionRetainsOwnedKeyAfterOverwrite(t *testing.T) {

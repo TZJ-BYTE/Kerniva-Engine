@@ -38,7 +38,7 @@ func requireFile(t *testing.T, path string) []byte {
 }
 
 func TestFrameEncoding(t *testing.T) {
-	ops := []rustengine.WriteOp{
+	ops := []WriteOp{
 		{Key: []byte{'a', 0}, Value: []byte{42}},
 		{Key: []byte("b"), Value: []byte("ignored"), Delete: true},
 	}
@@ -106,7 +106,7 @@ func TestWriterExcludesSecondOwnerAndSealsBySize(t *testing.T) {
 
 func TestReopenTruncatesUnconfirmedTail(t *testing.T) {
 	directory := t.TempDir()
-	first, err := encodeFrame(nil, 1, []rustengine.WriteOp{{Key: []byte("key"), Value: []byte("original")}}, false)
+	first, err := encodeFrame(nil, 1, []WriteOp{{Key: []byte("key"), Value: []byte("original")}}, false)
 	if err != nil {
 		t.Fatal(err)
 	}

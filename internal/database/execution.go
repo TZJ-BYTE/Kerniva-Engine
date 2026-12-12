@@ -1,15 +1,30 @@
 package database
 
-import "sync"
+import (
+	"sync"
+	"sync/atomic"
+)
 
-// The gate isolates compound commands while allowing audited single-key
-// operations to execute concurrently under their database and shard locks.
-var executionGate sync.RWMutex
+// A manager's gate isolates compound commands across all its databases.
+type executionGate struct {
+	sync.RWMutex
+	order uint64
+}
 
-func LockExecution()         { executionGate.Lock() }
-func UnlockExecution()       { executionGate.Unlock() }
-func LockSharedExecution()   { executionGate.RLock() }
-func UnlockSharedExecution() { executionGate.RUnlock() }
+// IDs impose a stable lock order when a snapshot spans separate instances.
+var nextExecutionGateID atomic.Uint64
+
+func (db *Database) executionGate() *executionGate {
+	if db.manager != nil {
+		return &db.manager.gate
+	}
+	return &db.gate
+}
+
+func LockExecution(db *Database)         { db.executionGate().Lock() }
+func UnlockExecution(db *Database)       { db.executionGate().Unlock() }
+func LockSharedExecution(db *Database)   { db.executionGate().RLock() }
+func UnlockSharedExecution(db *Database) { db.executionGate().RUnlock() }
 
 func (db *Database) ChangeChannel() <-chan struct{} {
 	db.changeMu.Lock()

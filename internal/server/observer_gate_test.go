@@ -13,7 +13,7 @@ func TestObserverCommandsCanRunAlongsideOrdinaryWrite(t *testing.T) {
 	manager := newExecutionTestManager(t)
 	connection := NewConnectionContext(manager.GetDefaultDB(), nil, nil)
 	// Ordinary SET holds the shared execution gate through durable commit.
-	database.LockSharedExecution()
+	database.LockSharedExecution(manager.GetDefaultDB())
 	finished := make(chan string, 1)
 	go func() {
 		if reply := dispatchTestCommand(connection, manager, "SELECT", "1"); reply != "+OK\r\n" {
@@ -24,12 +24,12 @@ func TestObserverCommandsCanRunAlongsideOrdinaryWrite(t *testing.T) {
 	}()
 	select {
 	case reply := <-finished:
-		database.UnlockSharedExecution()
+		database.UnlockSharedExecution(manager.GetDefaultDB())
 		if !strings.Contains(reply, "\ndb_id:1\n") {
 			t.Fatalf("observer did not report the selected database: %q", reply)
 		}
 	case <-time.After(time.Second):
-		database.UnlockSharedExecution()
+		database.UnlockSharedExecution(manager.GetDefaultDB())
 		<-finished
 		t.Fatal("observer waited for an unrelated ordinary write")
 	}

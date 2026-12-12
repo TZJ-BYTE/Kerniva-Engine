@@ -2,213 +2,93 @@ package database
 
 import (
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
-	"github.com/TZJ-BYTE/Kerniva/internal/protocol"
 )
-
-type shardKV struct {
-	idx int
-	key string
-	val []byte
-}
-
-type encodedPut struct {
-	key   string
-	bytes []byte
-}
 
 func (db *Database) mSetStringBytesLocked(args [][]byte) error {
 	if len(args) < 2 || len(args)%2 != 0 {
 		return fmt.Errorf("ERR wrong number of arguments for 'mset' command")
 	}
 
-	if !db.evictIfNeeded() {
-		return fmt.Errorf("OOM command not allowed when used memory (%d) > 'maxmemory' (%d)", db.usedMemory, db.maxMemory)
+	if err := db.checkMemoryLimit(); err != nil {
+		return err
 	}
 
-	groups := make([][]shardKV, ShardCount)
+	// operationMu covers the entire batch. getShard captures each key once,
+	// and repeated keys replace the pending write before the atomic commit.
+	now := time.Now().UnixMilli()
 	for i := 0; i < len(args); i += 2 {
-		k := bytesToString(args[i])
-		db.getShard(k)
-		si := getShardIndex(k)
-		groups[si] = append(groups[si], shardKV{key: k, val: args[i+1]})
-	}
-
-	var memDeltaTotal int64
-	touchedKeys := make([]string, 0, len(args)/2)
-	nowMs := time.Now().UnixMilli()
-
-	for si := 0; si < ShardCount; si++ {
-		items := groups[si]
-		if len(items) == 0 {
-			continue
-		}
-		shard := &db.shards[si]
-		var puts []encodedPut
-		shard.lock.Lock()
-		if shard.data == nil {
-			shard.data = make(map[string]*datastruct.DataValue)
-		}
-		for _, it := range items {
-			k := it.key
-			value := it.val
-
-			var memDelta int64
-			dv, exists := shard.data[k]
-			if exists && dv != nil && (dv.ExpireTime == 0 || nowMs <= dv.ExpireTime) {
-				oldSize := dv.ApproximateSize()
-				dv.ExpireTime = 0
-				switch vv := dv.Value.(type) {
-				case *datastruct.BytesString:
-					if cap(vv.Data) >= len(value) {
-						vv.Data = vv.Data[:len(value)]
-					} else {
-						vv.Data = make([]byte, len(value))
-					}
-					copy(vv.Data, value)
-				case *datastruct.String:
-					b := make([]byte, len(value))
-					copy(b, value)
-					dv.Value = &datastruct.BytesString{Data: b}
-				default:
-					b := make([]byte, len(value))
-					copy(b, value)
-					dv.Value = &datastruct.BytesString{Data: b}
-				}
-				dv.LastAccessedAt = nowMs
-				memDelta = dv.ApproximateSize() - oldSize
-			} else {
-				stableKey := strings.Clone(k)
-				b := make([]byte, len(value))
-				copy(b, value)
-				dv = &datastruct.DataValue{
-					Value:          &datastruct.BytesString{Data: b},
-					ExpireTime:     0,
-					LastAccessedAt: nowMs,
-				}
-				shard.data[stableKey] = dv
-				memDelta = int64(len(stableKey)) + dv.ApproximateSize()
-				k = stableKey
-			}
-
-			memDeltaTotal += memDelta
-			touchedKeys = append(touchedKeys, k)
-
-			if db.hasPersistence() {
-				dataBytes, err := dv.Serialize()
-				if err == nil {
-					puts = append(puts, encodedPut{key: k, bytes: dataBytes})
-				} else {
-					db.recordPersistenceError(err)
-					shard.lock.Unlock()
-					return err
-				}
-			}
-		}
-		shard.lock.Unlock()
-
-		if db.hasPersistence() && len(puts) > 0 {
-			for _, p := range puts {
-				if err := db.persistencePut(p.key, p.bytes); err != nil {
-					return err
-				}
-			}
+		key := bytesToString(args[i])
+		sh := db.getShard(key)
+		sh.lock.Lock()
+		dv := sh.putString(key, sh.data[key], args[i+1], 0, now)
+		sh.lock.Unlock()
+		if err := db.recordChange(key, dv); err != nil {
+			return err
 		}
 	}
-
-	if memDeltaTotal != 0 {
-		db.updateMemoryUsage(memDeltaTotal)
-	}
-	if len(touchedKeys) > 0 {
-		db.BumpKeyVersions(touchedKeys...)
-	}
-
 	return nil
 }
 
-func (db *Database) mGetStringsLocked(keys [][]byte) []string {
+// The caller holds operationMu exclusively, so values stay stable while copied.
+func (db *Database) mGetStringsLocked(keys [][]byte, strict bool) ([]string, []bool, error) {
 	out := make([]string, len(keys))
-	groups := make([][]shardKV, ShardCount)
-	for i, kb := range keys {
-		k := bytesToString(kb)
-		db.getLiveValue(k)
-		si := getShardIndex(k)
-		groups[si] = append(groups[si], shardKV{idx: i, key: k})
+	var present []bool
+	if strict {
+		present = make([]bool, len(keys))
 	}
-
-	now := time.Now().UnixMilli()
-	for si := 0; si < ShardCount; si++ {
-		items := groups[si]
-		if len(items) == 0 {
-			continue
-		}
-		shard := &db.shards[si]
-		shard.lock.RLock()
-		for _, it := range items {
-			dv := shard.data[it.key]
-			if dv == nil {
-				continue
-			}
-			if dv.ExpireTime > 0 && now > dv.ExpireTime {
-				continue
-			}
-			switch v := dv.Value.(type) {
-			case *datastruct.String:
-				out[it.idx] = v.Data
-			case *datastruct.BytesString:
-				b := make([]byte, len(v.Data))
-				copy(b, v.Data)
-				out[it.idx] = protocol.BytesToString(b)
-			default:
-				out[it.idx] = ""
-			}
-			if db.keyHeat != nil {
-				db.keyHeat.Add(it.key)
-			}
-		}
-		shard.lock.RUnlock()
+	type expiration struct {
+		index int
+		at    int64
 	}
+	var expirations []expiration
 
-	return out
-}
-
-func (db *Database) mGetStringCopiesLocked(keys [][]byte) ([]string, []bool, error) {
-	out := make([]string, len(keys))
-	ok := make([]bool, len(keys))
-
-	for i, kb := range keys {
-		k := bytesToString(kb)
-		dv, exists := db.getLiveValue(k)
-		if !exists || dv == nil {
+	for i, key := range keys {
+		dv, exists := db.getLiveValue(bytesToString(key))
+		if !exists {
 			continue
 		}
 
 		switch v := dv.Value.(type) {
 		case *datastruct.String:
 			out[i] = v.Data
-			ok[i] = true
 		case *datastruct.BytesString:
-			b := make([]byte, len(v.Data))
-			copy(b, v.Data)
-			out[i] = protocol.BytesToString(b)
-			ok[i] = true
+			out[i] = string(v.Data)
 		case nil:
+			continue
 		default:
-			return nil, nil, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
+			if strict {
+				return nil, nil, errWrongType
+			}
+			continue
 		}
-
-		if ok[i] && db.keyHeat != nil {
-			db.keyHeat.Add(k)
+		if strict {
+			present[i] = true
+		} else if dv.ExpireTime > 0 && out[i] != "" {
+			expirations = append(expirations, expiration{index: i, at: dv.ExpireTime})
 		}
 	}
 
-	return out, ok, nil
+	// The lenient API also excludes values that expire during the batch.
+	if len(expirations) != 0 {
+		now := time.Now().UnixMilli()
+		for _, expires := range expirations {
+			if now > expires.at {
+				out[expires.index] = ""
+			}
+		}
+	}
+	return out, present, nil
 }
 
-func (db *Database) mSetNXStringBytesLocked(args [][]byte) (bool, error) {
+func (db *Database) MSetNXStringBytes(args [][]byte) (_ bool, err error) {
+	if err = db.lockMutation(); err != nil {
+		return
+	}
+	defer db.unlockMutation(&err)
+
 	if len(args) < 2 || len(args)%2 != 0 {
 		return false, fmt.Errorf("ERR wrong number of arguments for 'msetnx' command")
 	}
@@ -225,52 +105,26 @@ func (db *Database) mSetNXStringBytesLocked(args [][]byte) (bool, error) {
 }
 
 func (db *Database) MSetStringBytes(args [][]byte) (err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
+	if err = db.lockMutation(); err != nil {
 		return
 	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
+	defer db.unlockMutation(&err)
 	return db.mSetStringBytesLocked(args)
 }
 
 func (db *Database) MGetStrings(keys [][]byte) (result0 []string) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
+	if db.lockOpen() != nil {
 		return
 	}
-	return db.mGetStringsLocked(keys)
+	defer db.operationMu.Unlock()
+	values, _, _ := db.mGetStringsLocked(keys, false)
+	return values
 }
 
 func (db *Database) MGetStringCopies(keys [][]byte) (result0 []string, result1 []bool, err error) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		err = errDatabaseClosed
+	if err = db.lockOpen(); err != nil {
 		return
 	}
-	return db.mGetStringCopiesLocked(keys)
-}
-
-func (db *Database) MSetNXStringBytes(args [][]byte) (result0 bool, err error) {
-	db.operationMu.Lock()
 	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.mSetNXStringBytesLocked(args)
+	return db.mGetStringsLocked(keys, true)
 }

@@ -1,61 +1,58 @@
 package database
 
 import (
-	"fmt"
+	"io"
 
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
-	"github.com/TZJ-BYTE/Kerniva/internal/protocol"
 )
 
-func (db *Database) getStringBytesCopyLocked(key []byte) ([]byte, bool, error) {
-	k := bytesToString(key)
-	dv, exists := db.getLiveValue(k)
-	if !exists || dv == nil {
+// borrowStringBytes returns a read-only view valid until the matching key or
+// exclusive operation lock is released. Public methods must copy escaping bytes.
+func (db *Database) borrowStringBytes(key []byte) ([]byte, bool, error) {
+	dv, exists := db.getLiveValue(bytesToString(key))
+	if !exists {
 		return nil, false, nil
 	}
+	return stringBytesView(dv)
+}
 
-	shard := db.getShard(k)
-	shard.lock.RLock()
+func stringBytesView(dv *datastruct.DataValue) ([]byte, bool, error) {
 	switch v := dv.Value.(type) {
 	case *datastruct.String:
-		out := []byte(v.Data)
-		shard.lock.RUnlock()
-		return out, true, nil
+		return stringToBytesRO(v.Data), true, nil
 	case *datastruct.BytesString:
-		out := make([]byte, len(v.Data))
-		copy(out, v.Data)
-		shard.lock.RUnlock()
-		return out, true, nil
+		return v.Data, true, nil
 	default:
-		shard.lock.RUnlock()
-		return nil, false, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
+		return nil, false, errWrongType
 	}
 }
 
-func (db *Database) getStringCopyLocked(key []byte) (string, bool, error) {
-	b, ok, err := db.getStringBytesCopyLocked(key)
-	if !ok || err != nil {
-		return "", ok, err
-	}
-	return protocol.BytesToString(b), true, nil
-}
-
-func (db *Database) GetStringBytesCopy(key []byte) (result0 []byte, result1 bool, err error) {
-	parallel := db.beginKeyOperation(bytesToString(key), false)
-	defer db.endKeyOperation(bytesToString(key), false, parallel)
+// CopyStringTo calls reserve once on a hit, including for an empty value.
+// reserve runs under the key lock and must not reenter the database. It owns
+// the destination and never receives a reference to the stored bytes.
+func (db *Database) CopyStringTo(key []byte, reserve func(int) []byte) (bool, error) {
+	stripe := db.beginKeyRead(bytesToString(key))
+	defer db.endKeyOperation(stripe, false)
 	if db.closed {
-		err = errDatabaseClosed
-		return
+		return false, errDatabaseClosed
 	}
-	return db.getStringBytesCopyLocked(key)
+	data, found, err := db.borrowStringBytes(key)
+	if found && copy(reserve(len(data)), data) != len(data) {
+		return true, io.ErrShortBuffer
+	}
+	return found, err
 }
 
-func (db *Database) GetStringCopy(key []byte) (result0 string, result1 bool, err error) {
-	parallel := db.beginKeyOperation(bytesToString(key), false)
-	defer db.endKeyOperation(bytesToString(key), false, parallel)
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-	return db.getStringCopyLocked(key)
+func (db *Database) GetStringBytesCopy(key []byte) ([]byte, bool, error) {
+	var data []byte
+	found, err := db.CopyStringTo(key, func(n int) []byte {
+		data = make([]byte, n)
+		return data
+	})
+	return data, found, err
+}
+
+func (db *Database) GetStringCopy(key []byte) (string, bool, error) {
+	data, found, err := db.GetStringBytesCopy(key)
+	return bytesToString(data), found, err
 }

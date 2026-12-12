@@ -1,6 +1,9 @@
 package protocol
 
-import "strconv"
+import (
+	"slices"
+	"strconv"
+)
 
 func AppendSimpleString(dst []byte, s string) []byte {
 	dst = append(dst, SimpleString)
@@ -30,20 +33,28 @@ func AppendNull(dst []byte) []byte {
 	return dst
 }
 
-func AppendBulkString(dst []byte, s string) []byte {
-	dst = append(dst, BulkString)
-	dst = strconv.AppendInt(dst, int64(len(s)), 10)
-	dst = append(dst, '\r', '\n')
-	dst = append(dst, s...)
-	dst = append(dst, '\r', '\n')
-	return dst
+// ReserveBulk appends a complete bulk string frame. The caller must fill
+// the returned payload before sending the frame.
+func ReserveBulk(dst []byte, n int) (frame, payload []byte) {
+	return appendBulk(dst, n, nil)
 }
 
 func AppendBulkBytes(dst []byte, b []byte) []byte {
-	dst = append(dst, BulkString)
-	dst = strconv.AppendInt(dst, int64(len(b)), 10)
-	dst = append(dst, '\r', '\n')
-	dst = append(dst, b...)
-	dst = append(dst, '\r', '\n')
-	return dst
+	frame, _ := appendBulk(dst, len(b), b)
+	return frame
+}
+
+func appendBulk(dst []byte, n int, src []byte) (frame, payload []byte) {
+	var header [24]byte
+	header[0] = BulkString
+	prefix := append(strconv.AppendInt(header[:1], int64(n), 10), '\r', '\n')
+	start := len(dst) + len(prefix)
+	end := start + n
+	frame = slices.Grow(dst, len(prefix)+n+2)[:end+2]
+	payload = frame[start:end:end]
+	// The input may overlap either delimiter. Move the payload first.
+	copy(payload, src)
+	copy(frame[len(dst):start], prefix)
+	frame[end], frame[end+1] = '\r', '\n'
+	return frame, payload
 }

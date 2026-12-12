@@ -79,7 +79,7 @@ func TestExpireCleanerStopWhileExecutionGateIsExclusive(t *testing.T) {
 	db := NewDatabase(0)
 	t.Cleanup(func() { _ = db.Close() })
 	db.StartExpireCleaner()
-	LockExecution()
+	LockExecution(db)
 	// Let at least one periodic scan attempt to enter the exclusive gate.
 	time.Sleep(250 * time.Millisecond)
 	stopped := make(chan struct{})
@@ -89,9 +89,9 @@ func TestExpireCleanerStopWhileExecutionGateIsExclusive(t *testing.T) {
 	}()
 	select {
 	case <-stopped:
-		UnlockExecution()
+		UnlockExecution(db)
 	case <-time.After(2 * time.Second):
-		UnlockExecution()
+		UnlockExecution(db)
 		waitPersistentSignal(t, stopped)
 		t.Fatal("expiration shutdown waited for the foreground execution gate")
 	}

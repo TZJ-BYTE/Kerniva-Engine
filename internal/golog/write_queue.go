@@ -4,7 +4,6 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/TZJ-BYTE/Kerniva/internal/rustengine"
 	"github.com/TZJ-BYTE/Kerniva/internal/writetrace"
 )
 
@@ -17,7 +16,7 @@ const (
 var errWriterClosed = errors.New("Go-log writer is closed")
 
 type writeRequest struct {
-	operations []rustengine.WriteOp
+	operations []WriteOp
 	reset      bool
 	result     chan error
 	trace      *writetrace.Request
@@ -35,7 +34,7 @@ func newWriteQueue() *writeQueue {
 
 // A synchronous caller keeps its inputs alive across the worker's append and
 // holds the queue read lock so Close cannot stop the worker before it replies.
-func (w *Writer) enqueueWrite(operations []rustengine.WriteOp, reset bool, row *writetrace.Request) error {
+func (w *Writer) enqueueWrite(operations []WriteOp, reset bool, row *writetrace.Request) error {
 	queue := w.writes
 	if row != nil {
 		row.Queue = row.Stamp()

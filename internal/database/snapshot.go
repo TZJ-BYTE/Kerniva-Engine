@@ -3,6 +3,7 @@ package database
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -53,8 +54,8 @@ func (db *snapshotDBImage) append(entry snapshotEntry) {
 }
 
 // SaveSnapshot publishes a complete image of the supplied logical databases.
-// The databases must be in ID order and fully resident. Capture acquires the
-// execution gate, so the caller must enter without holding it.
+// The databases must be in ID order and fully resident. The caller must enter
+// without holding any of their execution gates.
 func SaveSnapshot(dir string, dbs []*Database) error {
 	return saveSnapshot(dir, dbs, false)
 }
@@ -107,6 +108,7 @@ func saveSnapshot(dir string, dbs []*Database, final bool) error {
 // LoadSnapshot restores the newest committed generation into empty, standalone
 // Go databases. An absent snapshot is an empty startup. A corrupt latest
 // generation fails startup, since loading an older one can resurrect deletes.
+// The caller must enter without holding any destination execution gates.
 func LoadSnapshot(dir string, dbs []*Database) error {
 	return loadSnapshotGeneration(dir, dbs, nil)
 }
@@ -172,9 +174,42 @@ func lockSnapshotDatabases(dbs []*Database) func() {
 	}
 }
 
+func lockSnapshotExecution(dbs []*Database) func() {
+	if len(dbs) == 0 {
+		return func() {}
+	}
+	first := dbs[0].executionGate()
+	for _, db := range dbs[1:] {
+		if db.executionGate() != first {
+			return lockMixedSnapshotExecution(dbs)
+		}
+	}
+	db := dbs[0]
+	LockExecution(db)
+	return func() { UnlockExecution(db) }
+}
+
+func lockMixedSnapshotExecution(dbs []*Database) func() {
+	ordered := slices.Clone(dbs)
+	slices.SortFunc(ordered, func(a, b *Database) int {
+		return cmp.Compare(a.executionGate().order, b.executionGate().order)
+	})
+	ordered = slices.CompactFunc(ordered, func(a, b *Database) bool {
+		return a.executionGate() == b.executionGate()
+	})
+	for _, db := range ordered {
+		LockExecution(db)
+	}
+	return func() {
+		for i := len(ordered) - 1; i >= 0; i-- {
+			UnlockExecution(ordered[i])
+		}
+	}
+}
+
 func captureSnapshot(dbs []*Database, final bool) (snapshotImage, error) {
-	LockExecution()
-	defer UnlockExecution()
+	unlockExecution := lockSnapshotExecution(dbs)
+	defer unlockExecution()
 	unlock := lockSnapshotDatabases(dbs)
 	defer unlock()
 
@@ -380,6 +415,8 @@ func restoreSnapshot(path string, dbs []*Database) error {
 		return fmt.Errorf("snapshot checksum mismatch")
 	}
 
+	unlockExecution := lockSnapshotExecution(dbs)
+	defer unlockExecution()
 	unlock := lockSnapshotDatabases(dbs)
 	defer unlock()
 	for i, db := range dbs {

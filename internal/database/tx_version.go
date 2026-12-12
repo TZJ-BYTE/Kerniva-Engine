@@ -62,14 +62,18 @@ func (db *Database) BumpKeyVersions(keys ...string) {
 		return
 	}
 	for _, key := range keys {
-		shard := &db.versions[getShardIndex(key)]
-		shard.mu.Lock()
-		if entry := shard.keys[key]; entry != nil {
-			entry.version++
-		}
-		shard.mu.Unlock()
+		db.bumpKeyVersion(key)
 	}
 	db.notifyChange()
+}
+
+func (db *Database) bumpKeyVersion(key string) {
+	shard := &db.versions[getShardIndex(key)]
+	shard.mu.Lock()
+	if entry := shard.keys[key]; entry != nil {
+		entry.version++
+	}
+	shard.mu.Unlock()
 }
 
 func (db *Database) KeyVersion(key string) uint64 {

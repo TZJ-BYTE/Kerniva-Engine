@@ -38,8 +38,9 @@ type CommandCommand struct{}
 
 func (c *CommandCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
 	if len(args) == 0 {
-		names := make([]string, 0, len(DefaultRegistry.Commands()))
-		for name := range DefaultRegistry.Commands() {
+		commands := DefaultRegistry.Commands()
+		names := make([]string, 0, len(commands))
+		for name := range commands {
 			names = append(names, name)
 		}
 		sort.Strings(names)
@@ -150,15 +151,15 @@ func commandInfo(name string) *protocol.Response {
 	flags := []string{}
 	if spec.readonly {
 		flags = append(flags, "readonly")
-	} else if spec.firstKey > 0 {
+	} else if spec.keys.first > 0 {
 		flags = append(flags, "write")
 	}
-	if spec.firstKey == 0 && strings.Contains(" EVAL EVALSHA ZINTER ZUNION ZDIFF ZINTERSTORE ZUNIONSTORE ZDIFFSTORE LMPOP BLMPOP SINTERCARD XREAD XREADGROUP ", " "+name+" ") {
+	if spec.keys.movable() {
 		flags = append(flags, "movablekeys")
 	}
 	return protocol.MakeArrayResponses([]*protocol.Response{
 		protocol.MakeBulkString(strings.ToLower(name)), protocol.MakeInteger(int64(arity)), protocol.MakeArray(flags),
-		protocol.MakeInteger(int64(spec.firstKey)), protocol.MakeInteger(int64(spec.lastKey)), protocol.MakeInteger(int64(spec.keyStep)),
+		protocol.MakeInteger(int64(spec.keys.first)), protocol.MakeInteger(int64(spec.keys.last)), protocol.MakeInteger(int64(spec.keys.step)),
 	})
 }
 
@@ -173,45 +174,40 @@ func commandGetKeys(args [][]byte) *protocol.Response {
 	if invalid := DefaultRegistry.Validate(name, args[1:]); invalid != nil {
 		return invalid
 	}
-	spec := commandSpecs[name]
-	first, last, step := spec.firstKey, spec.lastKey, spec.keyStep
-	if last < 0 {
-		last = len(args) + last
-	}
-	switch name {
-	case "EVAL", "EVALSHA", "ZINTER", "ZUNION", "ZDIFF", "ZINTERSTORE", "ZUNIONSTORE", "ZDIFFSTORE", "LMPOP", "BLMPOP", "SINTERCARD":
-		countIndex := 1
-		if name == "EVAL" || name == "EVALSHA" || strings.HasSuffix(name, "STORE") || name == "BLMPOP" {
-			countIndex = 2
+	layout := commandSpecs[name].keys
+	if name == "LMPOP" || name == "BLMPOP" {
+		keys, _, _, err := parseListMPopArgs(name, args[layout.countIndex:], protocol.BytesToStringCopy)
+		if err != nil {
+			return protocol.MakeError(errors.New("ERR Invalid arguments specified for command"))
 		}
-		count, err := strconv.Atoi(string(args[countIndex]))
-		if err != nil || count < 0 || count > len(args)-countIndex-1 {
+		return protocol.MakeArray(keys)
+	}
+	if countIndex := layout.countIndex; countIndex > 0 {
+		countArg := protocol.BytesToString(args[countIndex])
+		count, err := strconv.Atoi(countArg)
+		if err != nil || count < 0 || count > len(args)-countIndex-1 ||
+			(!layout.allowZeroAndPlus && (count == 0 || strings.HasPrefix(countArg, "+"))) {
 			return protocol.MakeError(errors.New("ERR Invalid arguments specified for command"))
 		}
 		keys := make([]string, 0, count+1)
-		if strings.HasSuffix(name, "STORE") {
+		if layout.storeDestination {
 			keys = append(keys, string(args[1]))
 		}
 		for _, key := range args[countIndex+1 : countIndex+1+count] {
 			keys = append(keys, string(key))
 		}
 		return protocol.MakeArray(keys)
-	case "XREAD", "XREADGROUP":
-		for i := 1; i < len(args); i++ {
-			if !strings.EqualFold(string(args[i]), "STREAMS") {
-				continue
-			}
-			remaining := len(args) - i - 1
-			if remaining == 0 || remaining%2 != 0 {
-				break
-			}
-			keys := make([]string, 0, remaining/2)
-			for _, key := range args[i+1 : i+1+remaining/2] {
-				keys = append(keys, string(key))
-			}
-			return protocol.MakeArray(keys)
+	}
+	if layout.streams {
+		request, err := ParseBlockingStreamRead(args[1:], layout.groupedStream)
+		if err != nil {
+			return protocol.MakeError(errors.New("ERR Invalid arguments specified for command"))
 		}
-		return protocol.MakeError(errors.New("ERR Invalid arguments specified for command"))
+		return protocol.MakeArray(request.Keys)
+	}
+	first, last, step := layout.first, layout.last, layout.step
+	if last < 0 {
+		last = len(args) + last
 	}
 	keys := []string{}
 	if first > 0 && step > 0 {

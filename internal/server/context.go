@@ -30,10 +30,7 @@ type ConnectionContext struct {
 	memoryDBIndex int
 
 	// 认证状态（未来支持）
-	Authenticated bool
-
-	respBuf  []byte
-	writeBuf []byte
+	respBuf []byte
 
 	Tx *TransactionState
 
@@ -135,9 +132,7 @@ func newConnectionContext(parent context.Context, defaultDB *database.Database, 
 		requests:       make(chan connectionRequest, 128),
 		waitStarted:    make(chan struct{}, 1),
 		DB:             defaultDB,
-		Authenticated:  false,
 		respBuf:        make([]byte, 0, 512),
-		writeBuf:       make([]byte, 0, 4096),
 		Tx:             &TransactionState{},
 		pubsubChannels: make(map[string]struct{}),
 		pubsubPatterns: make(map[string]struct{}),

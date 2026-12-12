@@ -1,7 +1,7 @@
 package database
 
 import (
-	"fmt"
+	"maps"
 	"math/rand"
 	"path"
 	"sort"
@@ -11,23 +11,24 @@ import (
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
 )
 
-func (db *Database) sAddLocked(key string, members []string) (int64, error) {
+func (db *Database) SAdd(key string, members []string) (_ int64, err error) {
+	if err = db.lockMutation(); err != nil {
+		return
+	}
+	defer db.unlockMutation(&err)
+
 	if len(members) == 0 {
 		return 0, nil
 	}
 	db.getLiveValue(key)
-	if !db.evictIfNeeded() {
-		return 0, fmt.Errorf("OOM command not allowed when used memory (%d) > 'maxmemory' (%d)", db.usedMemory, db.maxMemory)
+	if err := db.checkMemoryLimit(); err != nil {
+		return 0, err
 	}
 
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
 
-	var memDelta int64
-	var stableKey string
-	var encodedValue []byte
 	var added int64
-	var serErr error
 
 	sh.lock.Lock()
 	if sh.data == nil {
@@ -35,15 +36,10 @@ func (db *Database) sAddLocked(key string, members []string) (int64, error) {
 	}
 	dv, exists := sh.data[key]
 	if !exists {
-		stableKey = strings.Clone(key)
 		dv = &datastruct.DataValue{ExpireTime: 0, LastAccessedAt: now}
-		sh.data[stableKey] = dv
-		memDelta += int64(len(stableKey))
-	} else {
-		stableKey = key
+		sh.data[strings.Clone(key)] = dv
 	}
 
-	oldSize := dv.ApproximateSize()
 	var s *datastruct.Set
 	if dv.Value == nil || (dv.ExpireTime > 0 && now > dv.ExpireTime) {
 		s = &datastruct.Set{Data: make(map[string]struct{})}
@@ -53,7 +49,7 @@ func (db *Database) sAddLocked(key string, members []string) (int64, error) {
 		sv, ok := dv.Value.(*datastruct.Set)
 		if !ok {
 			sh.lock.Unlock()
-			return 0, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
+			return 0, errWrongType
 		}
 		s = sv
 		if s.Data == nil {
@@ -67,63 +63,29 @@ func (db *Database) sAddLocked(key string, members []string) (int64, error) {
 		}
 	}
 	dv.LastAccessedAt = now
-	memDelta += dv.ApproximateSize() - oldSize
-
-	if db.hasPersistence() {
-		b, err := dv.Serialize()
-		if err == nil {
-			encodedValue = b
-		} else {
-			serErr = err
-		}
-	}
 	sh.lock.Unlock()
 
-	if serErr != nil {
-		db.recordPersistenceError(serErr)
-		return 0, serErr
+	if err := db.recordChange(key, dv); err != nil {
+		return 0, err
 	}
-	if memDelta != 0 {
-		db.updateMemoryUsage(memDelta)
-	}
-	if encodedValue != nil {
-		if err := db.persistencePut(stableKey, encodedValue); err != nil {
-			return 0, err
-		}
-	}
-	db.BumpKeyVersions(stableKey)
 	return added, nil
 }
 
-func (db *Database) sRemLocked(key string, members []string) (int64, error) {
+func (db *Database) SRem(key string, members []string) (_ int64, err error) {
+	if err = db.lockMutation(); err != nil {
+		return
+	}
+	defer db.unlockMutation(&err)
+
 	if len(members) == 0 {
 		return 0, nil
 	}
-	db.getLiveValue(key)
-
-	sh := db.getShard(key)
-	now := time.Now().UnixMilli()
-
-	var memDelta int64
+	sh, dv, s, err := lockExisting[datastruct.Set](db, key)
+	if s == nil {
+		return 0, err
+	}
 	var removed int64
-	var encodedValue []byte
-	var deleteKey bool
-	var serErr error
 
-	sh.lock.Lock()
-	dv, exists := sh.data[key]
-	if !exists || dv == nil || (dv.ExpireTime > 0 && now > dv.ExpireTime) {
-		sh.lock.Unlock()
-		return 0, nil
-	}
-
-	s, ok := dv.Value.(*datastruct.Set)
-	if !ok {
-		sh.lock.Unlock()
-		return 0, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
-	}
-
-	oldSize := dv.ApproximateSize()
 	for _, member := range members {
 		if s.Remove(member) {
 			removed++
@@ -132,191 +94,98 @@ func (db *Database) sRemLocked(key string, members []string) (int64, error) {
 
 	if len(s.Data) == 0 {
 		delete(sh.data, key)
-		deleteKey = true
-		memDelta = -int64(len(key)) - oldSize
+		dv = nil
 	} else {
-		dv.LastAccessedAt = now
-		memDelta = dv.ApproximateSize() - oldSize
-		if db.hasPersistence() {
-			b, err := dv.Serialize()
-			if err == nil {
-				encodedValue = b
-			} else {
-				serErr = err
-			}
-		}
+		dv.UpdateLastAccessed()
 	}
 	sh.lock.Unlock()
 
-	if serErr != nil {
-		db.recordPersistenceError(serErr)
-		return 0, serErr
+	if removed == 0 {
+		// Persist access metadata without marking the key changed for WATCH.
+		return 0, db.persistValue(key, dv)
 	}
-	if memDelta != 0 {
-		db.updateMemoryUsage(memDelta)
-	}
-	if deleteKey {
-		if err := db.persistenceDelete(key); err != nil {
-			return 0, err
-		}
-	} else if encodedValue != nil {
-		if err := db.persistencePut(key, encodedValue); err != nil {
-			return 0, err
-		}
-	}
-	if removed > 0 {
-		db.BumpKeyVersions(key)
+	if err := db.recordChange(key, dv); err != nil {
+		return 0, err
 	}
 	return removed, nil
 }
 
-func (db *Database) sIsMemberLocked(key, member string) (bool, error) {
-	db.getLiveValue(key)
-	sh := db.getShard(key)
-	now := time.Now().UnixMilli()
+func (db *Database) SIsMember(key, member string) (bool, error) {
+	if err := db.lockOpen(); err != nil {
+		return false, err
+	}
+	defer db.operationMu.Unlock()
 
-	sh.lock.RLock()
-	dv, exists := sh.data[key]
-	if !exists || dv == nil || (dv.ExpireTime > 0 && now > dv.ExpireTime) {
-		sh.lock.RUnlock()
-		return false, nil
-	}
-	s, ok := dv.Value.(*datastruct.Set)
-	if !ok {
-		sh.lock.RUnlock()
-		return false, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
-	}
-	out := s.Contains(member)
-	sh.lock.RUnlock()
-	return out, nil
+	s, err := borrowValue[datastruct.Set](db, key)
+	return s != nil && s.Contains(member), err
 }
 
 func (db *Database) sMembersLocked(key string) ([]string, error) {
-	db.getLiveValue(key)
-	sh := db.getShard(key)
-	now := time.Now().UnixMilli()
-
-	sh.lock.RLock()
-	dv, exists := sh.data[key]
-	if !exists || dv == nil || (dv.ExpireTime > 0 && now > dv.ExpireTime) {
-		sh.lock.RUnlock()
-		return []string{}, nil
+	s, err := borrowValue[datastruct.Set](db, key)
+	if err != nil {
+		return nil, err
 	}
-	s, ok := dv.Value.(*datastruct.Set)
-	if !ok {
-		sh.lock.RUnlock()
-		return nil, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
+	if s == nil {
+		return []string{}, nil
 	}
 	members := s.Members()
 	sort.Strings(members)
-	sh.lock.RUnlock()
 	return members, nil
 }
 
-func (db *Database) sCardLocked(key string) (int64, error) {
-	db.getLiveValue(key)
-	sh := db.getShard(key)
-	now := time.Now().UnixMilli()
-
-	sh.lock.RLock()
-	dv, exists := sh.data[key]
-	if !exists || dv == nil || (dv.ExpireTime > 0 && now > dv.ExpireTime) {
-		sh.lock.RUnlock()
-		return 0, nil
-	}
-	s, ok := dv.Value.(*datastruct.Set)
-	if !ok {
-		sh.lock.RUnlock()
-		return 0, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
-	}
-	out := int64(len(s.Data))
-	sh.lock.RUnlock()
-	return out, nil
-}
-
-func (db *Database) sInterLocked(keys []string) ([]string, error) {
-	result, err := db.setOp(keys, "inter")
-	if err != nil {
-		return nil, err
-	}
-	sort.Strings(result)
-	return result, nil
-}
-
-func (db *Database) sUnionLocked(keys []string) ([]string, error) {
-	result, err := db.setOp(keys, "union")
-	if err != nil {
-		return nil, err
-	}
-	sort.Strings(result)
-	return result, nil
-}
-
-func (db *Database) sDiffLocked(keys []string) ([]string, error) {
-	result, err := db.setOp(keys, "diff")
-	if err != nil {
-		return nil, err
-	}
-	sort.Strings(result)
-	return result, nil
-}
-
-func (db *Database) sInterCardLocked(keys []string, limit int64) (int64, error) {
-	result, err := db.setOp(keys, "inter")
-	if err != nil {
+func (db *Database) SCard(key string) (int64, error) {
+	if err := db.lockOpen(); err != nil {
 		return 0, err
 	}
-	card := int64(len(result))
-	if limit > 0 && card > limit {
-		return limit, nil
+	defer db.operationMu.Unlock()
+
+	s, err := borrowValue[datastruct.Set](db, key)
+	if s == nil {
+		return 0, err
 	}
-	return card, nil
+	return int64(len(s.Data)), nil
 }
 
-func (db *Database) sMIsMemberLocked(key string, members []string) ([]int64, error) {
+func (db *Database) SMIsMember(key string, members []string) ([]int64, error) {
+	if err := db.lockOpen(); err != nil {
+		return nil, err
+	}
+	defer db.operationMu.Unlock()
+
 	results := make([]int64, len(members))
-	for i, member := range members {
-		ok, err := db.sIsMemberLocked(key, member)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
-			results[i] = 1
+	if len(members) == 0 {
+		return results, nil
+	}
+	s, err := borrowValue[datastruct.Set](db, key)
+	if err != nil {
+		return nil, err
+	}
+	if s != nil {
+		for i, member := range members {
+			if s.Contains(member) {
+				results[i] = 1
+			}
 		}
 	}
 	return results, nil
 }
 
-func (db *Database) sPopLocked(key string) (string, bool, error) {
-	db.getLiveValue(key)
+func (db *Database) SPop(key string) (_ string, _ bool, err error) {
+	if err = db.lockMutation(); err != nil {
+		return
+	}
+	defer db.unlockMutation(&err)
 
-	sh := db.getShard(key)
-	now := time.Now().UnixMilli()
-
-	var memDelta int64
-	var encodedValue []byte
-	var deleteKey bool
-	var serErr error
+	sh, dv, s, err := lockExisting[datastruct.Set](db, key)
+	if s == nil {
+		return "", false, err
+	}
 	var out string
-
-	sh.lock.Lock()
-	dv, exists := sh.data[key]
-	if !exists || dv == nil || (dv.ExpireTime > 0 && now > dv.ExpireTime) {
-		sh.lock.Unlock()
-		return "", false, nil
-	}
-
-	s, ok := dv.Value.(*datastruct.Set)
-	if !ok {
-		sh.lock.Unlock()
-		return "", false, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
-	}
 	if len(s.Data) == 0 {
 		sh.lock.Unlock()
 		return "", false, nil
 	}
 
-	oldSize := dv.ApproximateSize()
 	idx := rand.Intn(len(s.Data))
 	i := 0
 	for member := range s.Data {
@@ -330,103 +199,52 @@ func (db *Database) sPopLocked(key string) (string, bool, error) {
 
 	if len(s.Data) == 0 {
 		delete(sh.data, key)
-		deleteKey = true
-		memDelta = -int64(len(key)) - oldSize
+		dv = nil
 	} else {
-		dv.LastAccessedAt = now
-		memDelta = dv.ApproximateSize() - oldSize
-		if db.hasPersistence() {
-			b, err := dv.Serialize()
-			if err == nil {
-				encodedValue = b
-			} else {
-				serErr = err
-			}
-		}
+		dv.UpdateLastAccessed()
 	}
 	sh.lock.Unlock()
 
-	if serErr != nil {
-		db.recordPersistenceError(serErr)
-		return "", false, serErr
+	if err := db.recordChange(key, dv); err != nil {
+		return "", false, err
 	}
-	if memDelta != 0 {
-		db.updateMemoryUsage(memDelta)
-	}
-	if deleteKey {
-		if err := db.persistenceDelete(key); err != nil {
-			return "", false, err
-		}
-	} else if encodedValue != nil {
-		if err := db.persistencePut(key, encodedValue); err != nil {
-			return "", false, err
-		}
-	}
-	db.BumpKeyVersions(key)
 	return out, true, nil
 }
 
-func (db *Database) sRandMemberLocked(key string) (string, bool, error) {
-	db.getLiveValue(key)
+func (db *Database) SRandMember(key string) (string, bool, error) {
+	if err := db.lockOpen(); err != nil {
+		return "", false, err
+	}
+	defer db.operationMu.Unlock()
 
-	sh := db.getShard(key)
-	now := time.Now().UnixMilli()
-
-	sh.lock.RLock()
-	dv, exists := sh.data[key]
-	if !exists || dv == nil || (dv.ExpireTime > 0 && now > dv.ExpireTime) {
-		sh.lock.RUnlock()
-		return "", false, nil
+	s, err := borrowValue[datastruct.Set](db, key)
+	if s == nil || len(s.Data) == 0 {
+		return "", false, err
 	}
-	s, ok := dv.Value.(*datastruct.Set)
-	if !ok {
-		sh.lock.RUnlock()
-		return "", false, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
-	}
-	if len(s.Data) == 0 {
-		sh.lock.RUnlock()
-		return "", false, nil
-	}
-	idx := rand.Intn(len(s.Data))
-	i := 0
-	out := ""
+	index := rand.Intn(len(s.Data))
 	for member := range s.Data {
-		if i == idx {
-			out = member
-			break
+		if index == 0 {
+			return member, true, nil
 		}
-		i++
+		index--
 	}
-	sh.lock.RUnlock()
-	return out, true, nil
+	return "", false, nil
 }
 
-func (db *Database) sScanLocked(key string, cursor int, pattern string, count int) (int, []string, error) {
-	db.getLiveValue(key)
+func (db *Database) SScan(key string, cursor int, pattern string, count int) (int, []string, error) {
+	if err := db.lockOpen(); err != nil {
+		return 0, nil, err
+	}
+	defer db.operationMu.Unlock()
 
-	sh := db.getShard(key)
-	now := time.Now().UnixMilli()
-
-	sh.lock.RLock()
-	dv, exists := sh.data[key]
-	if !exists || dv == nil || (dv.ExpireTime > 0 && now > dv.ExpireTime) {
-		sh.lock.RUnlock()
+	members, err := db.sMembersLocked(key)
+	if err != nil {
+		return 0, nil, err
+	}
+	if cursor < 0 || cursor >= len(members) {
 		return 0, []string{}, nil
 	}
-	s, ok := dv.Value.(*datastruct.Set)
-	if !ok {
-		sh.lock.RUnlock()
-		return 0, nil, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
-	}
-	members := s.Members()
-	sort.Strings(members)
-	sh.lock.RUnlock()
-
-	if cursor >= len(members) {
-		return 0, []string{}, nil
-	}
-
-	result := make([]string, 0, count)
+	result := make([]string, 0, max(0, min(count, len(members)-cursor)))
 	idx := cursor
 	for idx < len(members) && len(result) < count {
 		member := members[idx]
@@ -451,93 +269,52 @@ func (db *Database) sScanLocked(key string, cursor int, pattern string, count in
 	return nextCursor, result, nil
 }
 
-func (db *Database) sMoveLocked(source, destination, member string) (bool, error) {
+func (db *Database) SMove(source, destination, member string) (_ bool, err error) {
+	if err = db.lockMutation(); err != nil {
+		return
+	}
+	defer db.unlockMutation(&err)
+
+	// These lookups capture both keys before either can change.
 	db.getLiveValue(source)
 	db.getLiveValue(destination)
-	if !db.evictIfNeeded() {
-		return false, fmt.Errorf("OOM command not allowed when used memory (%d) > 'maxmemory' (%d)", db.usedMemory, db.maxMemory)
-	}
-
-	srcIdx := getShardIndex(source)
-	dstIdx := getShardIndex(destination)
-	first, second := srcIdx, dstIdx
-	if first > second {
-		first, second = second, first
-	}
-	s1 := &db.shards[first]
-	s2 := &db.shards[second]
-	if first == second {
-		s2 = s1
+	if err := db.checkMemoryLimit(); err != nil {
+		return false, err
 	}
 
 	now := time.Now().UnixMilli()
-	var memDelta int64
-	var srcDelete bool
-	var dstStableKey string
-	var srcBytes []byte
-	var dstBytes []byte
-	var srcSerErr error
-	var dstSerErr error
-	moved := false
+	shards := db.lockShardPair(source, destination)
+	defer shards.unlock()
 
-	s1.lock.Lock()
-	if s2 != s1 {
-		s2.lock.Lock()
-	}
-
-	srcShard := &db.shards[srcIdx]
-	dstShard := &db.shards[dstIdx]
-
-	srcDV, srcExists := srcShard.data[source]
+	srcDV, srcExists := shards.source.data[source]
 	if !srcExists || srcDV == nil || (srcDV.ExpireTime > 0 && now > srcDV.ExpireTime) {
-		if s2 != s1 {
-			s2.lock.Unlock()
-		}
-		s1.lock.Unlock()
 		return false, nil
 	}
 
 	srcSet, ok := srcDV.Value.(*datastruct.Set)
 	if !ok {
-		if s2 != s1 {
-			s2.lock.Unlock()
-		}
-		s1.lock.Unlock()
-		return false, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
+		return false, errWrongType
 	}
-	if !srcSet.Contains(member) {
-		if s2 != s1 {
-			s2.lock.Unlock()
-		}
-		s1.lock.Unlock()
+	if !srcSet.Remove(member) {
 		return false, nil
 	}
 
-	oldSrcSize := srcDV.ApproximateSize()
-	srcSet.Remove(member)
 	if len(srcSet.Data) == 0 {
-		delete(srcShard.data, source)
-		srcDelete = true
-		memDelta -= int64(len(source)) + oldSrcSize
+		delete(shards.source.data, source)
+		srcDV = nil
 	} else {
 		srcDV.LastAccessedAt = now
-		memDelta += srcDV.ApproximateSize() - oldSrcSize
 	}
 
-	if dstShard.data == nil {
-		dstShard.data = make(map[string]*datastruct.DataValue)
+	if shards.destination.data == nil {
+		shards.destination.data = make(map[string]*datastruct.DataValue)
 	}
-	dstDV, dstExists := dstShard.data[destination]
+	dstDV, dstExists := shards.destination.data[destination]
 	if !dstExists {
-		dstStableKey = strings.Clone(destination)
 		dstDV = &datastruct.DataValue{ExpireTime: 0, LastAccessedAt: now}
-		dstShard.data[dstStableKey] = dstDV
-		memDelta += int64(len(dstStableKey))
-	} else {
-		dstStableKey = destination
+		shards.destination.data[strings.Clone(destination)] = dstDV
 	}
 
-	oldDstSize := dstDV.ApproximateSize()
 	var dstSet *datastruct.Set
 	if dstDV.Value == nil || (dstDV.ExpireTime > 0 && now > dstDV.ExpireTime) {
 		dstSet = &datastruct.Set{Data: make(map[string]struct{})}
@@ -546,11 +323,7 @@ func (db *Database) sMoveLocked(source, destination, member string) (bool, error
 	} else {
 		sv, ok := dstDV.Value.(*datastruct.Set)
 		if !ok {
-			if s2 != s1 {
-				s2.lock.Unlock()
-			}
-			s1.lock.Unlock()
-			return false, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
+			return false, errWrongType
 		}
 		dstSet = sv
 		if dstSet.Data == nil {
@@ -559,378 +332,203 @@ func (db *Database) sMoveLocked(source, destination, member string) (bool, error
 	}
 	dstSet.Add(strings.Clone(member))
 	dstDV.LastAccessedAt = now
-	memDelta += dstDV.ApproximateSize() - oldDstSize
-	moved = true
 
-	if db.hasPersistence() {
-		if !srcDelete {
-			srcBytes, srcSerErr = srcDV.Serialize()
-		}
-		dstBytes, dstSerErr = dstDV.Serialize()
-	}
-
-	if s2 != s1 {
-		s2.lock.Unlock()
-	}
-	s1.lock.Unlock()
-
-	if srcSerErr != nil {
-		db.recordPersistenceError(srcSerErr)
-		return false, srcSerErr
-	}
-	if dstSerErr != nil {
-		db.recordPersistenceError(dstSerErr)
-		return false, dstSerErr
-	}
-	if memDelta != 0 {
-		db.updateMemoryUsage(memDelta)
-	}
-	if srcDelete {
-		if err := db.persistenceDelete(source); err != nil {
-			return false, err
-		}
-	} else if srcBytes != nil {
-		if err := db.persistencePut(source, srcBytes); err != nil {
+	// When moving to the same key, only its final state belongs in the WAL.
+	if source != destination {
+		if err := db.recordChange(source, srcDV); err != nil {
 			return false, err
 		}
 	}
-	if dstBytes != nil {
-		if err := db.persistencePut(dstStableKey, dstBytes); err != nil {
-			return false, err
-		}
+	if err := db.recordChange(destination, dstDV); err != nil {
+		return false, err
 	}
-	if moved {
-		db.BumpKeyVersions(source, dstStableKey)
+	return true, nil
+}
+
+func (db *Database) setStore(destination string, keys []string, mode string) (count int64, err error) {
+	if err = db.lockMutation(); err != nil {
+		return
 	}
-	return moved, nil
-}
-
-func (db *Database) sInterStoreLocked(destination string, keys []string) (int64, error) {
-	return db.setStore(destination, keys, "inter")
-}
-
-func (db *Database) sUnionStoreLocked(destination string, keys []string) (int64, error) {
-	return db.setStore(destination, keys, "union")
-}
-
-func (db *Database) sDiffStoreLocked(destination string, keys []string) (int64, error) {
-	return db.setStore(destination, keys, "diff")
-}
-
-func (db *Database) setStore(destination string, keys []string, mode string) (int64, error) {
-	result, err := db.setOp(keys, mode)
+	defer db.unlockMutation(&err)
+	sets, err := db.setInputs(keys)
 	if err != nil {
 		return 0, err
 	}
-	sort.Strings(result)
-
+	result := combineSets(sets, mode)
 	if len(result) == 0 {
-		if _, err := db.deleteWithErrorLocked(destination); err != nil {
-			return 0, err
-		}
-		return 0, nil
+		_, err := db.deleteWithErrorLocked(destination)
+		return 0, err
 	}
-	if !db.evictIfNeeded() {
-		return 0, fmt.Errorf("OOM command not allowed when used memory (%d) > 'maxmemory' (%d)", db.usedMemory, db.maxMemory)
-	}
-
-	set := &datastruct.Set{Data: make(map[string]struct{}, len(result))}
-	for _, member := range result {
-		set.Add(strings.Clone(member))
-	}
-	if err := db.setLocked(destination, &datastruct.DataValue{
-		Value:          set,
-		ExpireTime:     0,
+	// The result owns its map even if destination is also a source.
+	err = db.storeOwnedValue(destination, &datastruct.DataValue{
+		Value:          &datastruct.Set{Data: result},
 		LastAccessedAt: time.Now().UnixMilli(),
-	}); err != nil {
+	})
+	if err != nil {
 		return 0, err
 	}
 	return int64(len(result)), nil
 }
 
-func (db *Database) setOp(keys []string, mode string) ([]string, error) {
-	if len(keys) == 0 {
-		return []string{}, nil
-	}
-
+func (db *Database) setInputs(keys []string) ([]map[string]struct{}, error) {
+	// Callers hold operationMu exclusively, so the maps remain stable. Check
+	// all keys in argument order before reducing the sets or applying a limit.
 	sets := make([]map[string]struct{}, len(keys))
 	for i, key := range keys {
-		db.getLiveValue(key)
-		sh := db.getShard(key)
-		now := time.Now().UnixMilli()
-
-		sh.lock.RLock()
-		dv, exists := sh.data[key]
-		if !exists || dv == nil || (dv.ExpireTime > 0 && now > dv.ExpireTime) {
-			sh.lock.RUnlock()
-			sets[i] = map[string]struct{}{}
-			continue
+		set, err := borrowValue[datastruct.Set](db, key)
+		if err != nil {
+			return nil, err
 		}
-		s, ok := dv.Value.(*datastruct.Set)
-		if !ok {
-			sh.lock.RUnlock()
-			return nil, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
+		if set != nil {
+			sets[i] = set.Data
 		}
-		copied := make(map[string]struct{}, len(s.Data))
-		for member := range s.Data {
-			copied[member] = struct{}{}
-		}
-		sh.lock.RUnlock()
-		sets[i] = copied
 	}
+	return sets, nil
+}
 
-	switch mode {
-	case "union":
-		out := make(map[string]struct{})
-		for _, set := range sets {
-			for member := range set {
-				out[member] = struct{}{}
-			}
-		}
-		return mapKeys(out), nil
-	case "diff":
-		out := make(map[string]struct{}, len(sets[0]))
-		for member := range sets[0] {
-			out[member] = struct{}{}
-		}
-		for _, set := range sets[1:] {
-			for member := range set {
-				delete(out, member)
-			}
-		}
-		return mapKeys(out), nil
+func (db *Database) setMembers(keys []string, mode string) ([]string, error) {
+	if err := db.lockOpen(); err != nil {
+		return nil, err
+	}
+	defer db.operationMu.Unlock()
+	sets, err := db.setInputs(keys)
+	if err != nil {
+		return nil, err
+	}
+	result := []string{}
+	switch {
+	case len(sets) == 1:
+		result = setMemberNames(sets[0])
+	case mode == "inter":
+		intersectSets(sets, 0, func(member string) { result = append(result, member) })
 	default:
-		out := make(map[string]struct{}, len(sets[0]))
-		for member := range sets[0] {
-			out[member] = struct{}{}
-		}
+		result = setMemberNames(combineSets(sets, mode))
+	}
+	sort.Strings(result)
+	return result, nil
+}
+
+func combineSets(sets []map[string]struct{}, mode string) map[string]struct{} {
+	if len(sets) == 0 {
+		return nil
+	}
+	if mode == "diff" || len(sets) == 1 {
+		result := maps.Clone(sets[0])
 		for _, set := range sets[1:] {
-			for member := range out {
-				if _, ok := set[member]; !ok {
-					delete(out, member)
+			if len(result) == 0 {
+				break
+			}
+			if len(set) <= len(result) {
+				for member := range set {
+					delete(result, member)
+				}
+			} else {
+				for member := range result {
+					if _, found := set[member]; found {
+						delete(result, member)
+					}
 				}
 			}
 		}
-		return mapKeys(out), nil
+		return result
 	}
+	result := make(map[string]struct{})
+	if mode == "union" {
+		for _, set := range sets {
+			maps.Copy(result, set)
+		}
+	} else {
+		intersectSets(sets, 0, func(member string) { result[member] = struct{}{} })
+	}
+	return result
 }
 
-func mapKeys(m map[string]struct{}) []string {
-	out := make([]string, 0, len(m))
-	for key := range m {
-		out = append(out, key)
+func intersectSets(sets []map[string]struct{}, limit int64, emit func(string)) int64 {
+	if len(sets) == 0 {
+		return 0
 	}
-	return out
+	smallest := 0
+	for i := 1; i < len(sets); i++ {
+		if len(sets[i]) < len(sets[smallest]) {
+			smallest = i
+		}
+	}
+	if emit == nil && len(sets) == 1 {
+		count := int64(len(sets[0]))
+		if limit > 0 {
+			count = min(count, limit)
+		}
+		return count
+	}
+
+	sets[0], sets[smallest] = sets[smallest], sets[0]
+	var count int64
+memberLoop:
+	for member := range sets[0] {
+		for _, set := range sets[1:] {
+			if _, exists := set[member]; !exists {
+				continue memberLoop
+			}
+		}
+		if emit != nil {
+			emit(member)
+		}
+		count++
+		if limit > 0 && count == limit {
+			break
+		}
+	}
+	return count
 }
 
-func (db *Database) SAdd(key string, members []string) (result0 int64, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
+func setMemberNames(set map[string]struct{}) []string {
+	result := make([]string, 0, len(set))
+	for member := range set {
+		result = append(result, member)
 	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.sAddLocked(key, members)
-}
-
-func (db *Database) SRem(key string, members []string) (result0 int64, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.sRemLocked(key, members)
-}
-
-func (db *Database) SIsMember(key, member string) (result0 bool, err error) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-	return db.sIsMemberLocked(key, member)
+	return result
 }
 
 func (db *Database) SMembers(key string) (result0 []string, err error) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		err = errDatabaseClosed
+	if err = db.lockOpen(); err != nil {
 		return
 	}
+	defer db.operationMu.Unlock()
 	return db.sMembersLocked(key)
 }
 
-func (db *Database) SCard(key string) (result0 int64, err error) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-	return db.sCardLocked(key)
+func (db *Database) SInter(keys []string) ([]string, error) {
+	return db.setMembers(keys, "inter")
 }
 
-func (db *Database) SInter(keys []string) (result0 []string, err error) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-	return db.sInterLocked(keys)
+func (db *Database) SUnion(keys []string) ([]string, error) {
+	return db.setMembers(keys, "union")
 }
 
-func (db *Database) SUnion(keys []string) (result0 []string, err error) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-	return db.sUnionLocked(keys)
+func (db *Database) SDiff(keys []string) ([]string, error) {
+	return db.setMembers(keys, "diff")
 }
 
-func (db *Database) SDiff(keys []string) (result0 []string, err error) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		err = errDatabaseClosed
-		return
+func (db *Database) SInterCard(keys []string, limit int64) (int64, error) {
+	if err := db.lockOpen(); err != nil {
+		return 0, err
 	}
-	return db.sDiffLocked(keys)
-}
-
-func (db *Database) SInterCard(keys []string, limit int64) (result0 int64, err error) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-	return db.sInterCardLocked(keys, limit)
-}
-
-func (db *Database) SMIsMember(key string, members []string) (result0 []int64, err error) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-	return db.sMIsMemberLocked(key, members)
-}
-
-func (db *Database) SPop(key string) (result0 string, result1 bool, err error) {
-	db.operationMu.Lock()
 	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
+	sets, err := db.setInputs(keys)
+	if err != nil {
+		return 0, err
 	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.sPopLocked(key)
+	return intersectSets(sets, limit, nil), nil
 }
 
-func (db *Database) SRandMember(key string) (result0 string, result1 bool, err error) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-	return db.sRandMemberLocked(key)
+func (db *Database) SInterStore(destination string, keys []string) (int64, error) {
+	return db.setStore(destination, keys, "inter")
 }
 
-func (db *Database) SScan(key string, cursor int, pattern string, count int) (result0 int, result1 []string, err error) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-	return db.sScanLocked(key, cursor, pattern, count)
+func (db *Database) SUnionStore(destination string, keys []string) (int64, error) {
+	return db.setStore(destination, keys, "union")
 }
 
-func (db *Database) SMove(source, destination, member string) (result0 bool, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.sMoveLocked(source, destination, member)
-}
-
-func (db *Database) SInterStore(destination string, keys []string) (result0 int64, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.sInterStoreLocked(destination, keys)
-}
-
-func (db *Database) SUnionStore(destination string, keys []string) (result0 int64, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.sUnionStoreLocked(destination, keys)
-}
-
-func (db *Database) SDiffStore(destination string, keys []string) (result0 int64, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.sDiffStoreLocked(destination, keys)
+func (db *Database) SDiffStore(destination string, keys []string) (int64, error) {
+	return db.setStore(destination, keys, "diff")
 }

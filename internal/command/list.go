@@ -12,76 +12,35 @@ import (
 type LPushCommand struct{}
 
 func (c *LPushCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
-	if len(args) < 2 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'lpush' command"))
-	}
-
-	key := argString(args, 0)
-	vals := make([]string, 0, len(args)-1)
-	for i := 1; i < len(args); i++ {
-		vals = append(vals, argString(args, i))
-	}
-	n, err := db.LPush(key, vals)
-	if err != nil {
-		return protocol.MakeError(err)
-	}
-	return protocol.MakeInteger(int64(n))
+	return executeListPush(args, "lpush", db.LPush)
 }
 
 // LPushXCommand LPUSHX 命令
 type LPushXCommand struct{}
 
 func (c *LPushXCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
-	if len(args) < 2 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'lpushx' command"))
-	}
-
-	key := argString(args, 0)
-	vals := make([]string, 0, len(args)-1)
-	for i := 1; i < len(args); i++ {
-		vals = append(vals, argString(args, i))
-	}
-	n, err := db.LPushX(key, vals)
-	if err != nil {
-		return protocol.MakeError(err)
-	}
-	return protocol.MakeInteger(int64(n))
+	return executeListPush(args, "lpushx", db.LPushX)
 }
 
 // RPushCommand RPUSH 命令
 type RPushCommand struct{}
 
 func (c *RPushCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
-	if len(args) < 2 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'rpush' command"))
-	}
-
-	key := argString(args, 0)
-	vals := make([]string, 0, len(args)-1)
-	for i := 1; i < len(args); i++ {
-		vals = append(vals, argString(args, i))
-	}
-	n, err := db.RPush(key, vals)
-	if err != nil {
-		return protocol.MakeError(err)
-	}
-	return protocol.MakeInteger(int64(n))
+	return executeListPush(args, "rpush", db.RPush)
 }
 
 // RPushXCommand RPUSHX 命令
 type RPushXCommand struct{}
 
 func (c *RPushXCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
-	if len(args) < 2 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'rpushx' command"))
-	}
+	return executeListPush(args, "rpushx", db.RPushX)
+}
 
-	key := argString(args, 0)
-	vals := make([]string, 0, len(args)-1)
-	for i := 1; i < len(args); i++ {
-		vals = append(vals, argString(args, i))
+func executeListPush(args [][]byte, name string, push func(string, []string) (int, error)) *protocol.Response {
+	if len(args) < 2 {
+		return protocol.MakeError(errors.New("ERR wrong number of arguments for '" + name + "' command"))
 	}
-	n, err := db.RPushX(key, vals)
+	n, err := push(argString(args, 0), byteArgsToStrings(args[1:]))
 	if err != nil {
 		return protocol.MakeError(err)
 	}
@@ -92,45 +51,19 @@ func (c *RPushXCommand) Execute(db *database.Database, args [][]byte) *protocol.
 type LPopCommand struct{}
 
 func (c *LPopCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
-	if len(args) != 1 && len(args) != 2 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'lpop' command"))
-	}
-
-	key := argString(args, 0)
-	if len(args) == 2 {
-		count, err := parseStrictIntArg(args[1])
-		if err != nil {
-			return protocol.MakeError(err)
-		}
-		if count < 0 {
-			return protocol.MakeError(errors.New("ERR value is out of range, must be positive"))
-		}
-		values, ok, err := db.LPopCount(key, count)
-		if err != nil {
-			return protocol.MakeError(err)
-		}
-		if !ok {
-			return protocol.MakeNull()
-		}
-		return protocol.MakeArray(values)
-	}
-
-	val, ok, err := db.LPop(key)
-	if err != nil {
-		return protocol.MakeError(err)
-	}
-	if !ok {
-		return protocol.MakeNull()
-	}
-	return protocol.MakeBulkString(val)
+	return executeListPop(args, "lpop", db.LPop, db.LPopCount)
 }
 
 // RPopCommand RPOP 命令
 type RPopCommand struct{}
 
 func (c *RPopCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
+	return executeListPop(args, "rpop", db.RPop, db.RPopCount)
+}
+
+func executeListPop(args [][]byte, name string, pop func(string) (string, bool, error), popCount func(string, int) ([]string, bool, error)) *protocol.Response {
 	if len(args) != 1 && len(args) != 2 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'rpop' command"))
+		return protocol.MakeError(errors.New("ERR wrong number of arguments for '" + name + "' command"))
 	}
 
 	key := argString(args, 0)
@@ -142,7 +75,7 @@ func (c *RPopCommand) Execute(db *database.Database, args [][]byte) *protocol.Re
 		if count < 0 {
 			return protocol.MakeError(errors.New("ERR value is out of range, must be positive"))
 		}
-		values, ok, err := db.RPopCount(key, count)
+		values, ok, err := popCount(key, count)
 		if err != nil {
 			return protocol.MakeError(err)
 		}
@@ -152,7 +85,7 @@ func (c *RPopCommand) Execute(db *database.Database, args [][]byte) *protocol.Re
 		return protocol.MakeArray(values)
 	}
 
-	val, ok, err := db.RPop(key)
+	val, ok, err := pop(key)
 	if err != nil {
 		return protocol.MakeError(err)
 	}
@@ -187,8 +120,10 @@ func (c *LRangeCommand) Execute(db *database.Database, args [][]byte) *protocol.
 	}
 
 	key := argString(args, 0)
-	start := parseIntBytes(args[1])
-	stop := parseIntBytes(args[2])
+	start, stop, err := parseListRange(args[1], args[2])
+	if err != nil {
+		return protocol.MakeError(err)
+	}
 	result, err := db.LRange(key, start, stop)
 	if err != nil {
 		return protocol.MakeError(err)
@@ -203,7 +138,10 @@ func (c *LIndexCommand) Execute(db *database.Database, args [][]byte) *protocol.
 	if len(args) != 2 {
 		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'lindex' command"))
 	}
-	idx := parseIntBytes(args[1])
+	idx, err := parseStrictIntArg(args[1])
+	if err != nil {
+		return protocol.MakeError(err)
+	}
 	value, ok, err := db.LIndex(argString(args, 0), idx)
 	if err != nil {
 		return protocol.MakeError(err)
@@ -221,7 +159,10 @@ func (c *LSetCommand) Execute(db *database.Database, args [][]byte) *protocol.Re
 	if len(args) != 3 {
 		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'lset' command"))
 	}
-	idx := parseIntBytes(args[1])
+	idx, err := parseStrictIntArg(args[1])
+	if err != nil {
+		return protocol.MakeError(err)
+	}
 	if err := db.LSet(argString(args, 0), idx, argString(args, 2)); err != nil {
 		return protocol.MakeError(err)
 	}
@@ -235,8 +176,10 @@ func (c *LTrimCommand) Execute(db *database.Database, args [][]byte) *protocol.R
 	if len(args) != 3 {
 		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'ltrim' command"))
 	}
-	start := parseIntBytes(args[1])
-	stop := parseIntBytes(args[2])
+	start, stop, err := parseListRange(args[1], args[2])
+	if err != nil {
+		return protocol.MakeError(err)
+	}
 	if err := db.LTrim(argString(args, 0), start, stop); err != nil {
 		return protocol.MakeError(err)
 	}
@@ -268,11 +211,11 @@ func (c *LMoveCommand) Execute(db *database.Database, args [][]byte) *protocol.R
 		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'lmove' command"))
 	}
 
-	fromLeft, err := parseListSide(args[2])
+	fromLeft, err := ParseListSide(args[2])
 	if err != nil {
 		return protocol.MakeError(err)
 	}
-	toLeft, err := parseListSide(args[3])
+	toLeft, err := ParseListSide(args[3])
 	if err != nil {
 		return protocol.MakeError(err)
 	}
@@ -291,7 +234,7 @@ func (c *LMoveCommand) Execute(db *database.Database, args [][]byte) *protocol.R
 type LMPopCommand struct{}
 
 func (c *LMPopCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
-	keys, fromLeft, count, err := parseListMPopArgs("lmpop", args)
+	keys, fromLeft, count, err := parseListMPopArgs("lmpop", args, protocol.BytesToString)
 	if err != nil {
 		return protocol.MakeError(err)
 	}
@@ -303,7 +246,7 @@ func (c *LMPopCommand) Execute(db *database.Database, args [][]byte) *protocol.R
 	if !ok {
 		return protocol.MakeNull()
 	}
-	return makeListKeyArrayResponse(key, values)
+	return MakeListKeyArrayResponse(key, values)
 }
 
 // LPosCommand LPOS 命令
@@ -403,8 +346,9 @@ func (c *LRemCommand) Execute(db *database.Database, args [][]byte) *protocol.Re
 	return protocol.MakeInteger(int64(removed))
 }
 
-func parseListSide(b []byte) (bool, error) {
-	switch strings.ToUpper(argString([][]byte{b}, 0)) {
+// ParseListSide interprets LEFT and RIGHT for list movement and popping.
+func ParseListSide(b []byte) (bool, error) {
+	switch strings.ToUpper(protocol.BytesToString(b)) {
 	case "LEFT":
 		return true, nil
 	case "RIGHT":
@@ -422,12 +366,21 @@ func parseStrictIntArg(b []byte) (int, error) {
 	return n, nil
 }
 
-func parseIntBytes(b []byte) int {
-	n, _ := protocol.ParseInt(b)
-	return n
+func parseListRange(startArg, stopArg []byte) (int, int, error) {
+	start, err := parseStrictIntArg(startArg)
+	if err != nil {
+		return 0, 0, err
+	}
+	stop, err := parseStrictIntArg(stopArg)
+	return start, stop, err
 }
 
-func parseListMPopArgs(commandName string, args [][]byte) ([]string, bool, int, error) {
+// ParseBlockingListMPopArgs parses the arguments after the timeout and owns the keys.
+func ParseBlockingListMPopArgs(args [][]byte) ([]string, bool, int, error) {
+	return parseListMPopArgs("blmpop", args, protocol.BytesToStringCopy)
+}
+
+func parseListMPopArgs(commandName string, args [][]byte, readString func([]byte) string) ([]string, bool, int, error) {
 	if len(args) < 3 {
 		return nil, false, 0, errors.New("ERR wrong number of arguments for '" + commandName + "' command")
 	}
@@ -439,32 +392,29 @@ func parseListMPopArgs(commandName string, args [][]byte) ([]string, bool, int, 
 	if numKeys <= 0 {
 		return nil, false, 0, errors.New("ERR numkeys should be greater than 0")
 	}
-	if len(args) < numKeys+2 {
+	if numKeys > len(args)-2 {
 		return nil, false, 0, errors.New("ERR wrong number of arguments for '" + commandName + "' command")
 	}
 
 	keys := make([]string, 0, numKeys)
 	for i := 0; i < numKeys; i++ {
-		keys = append(keys, argString(args, i+1))
+		keys = append(keys, readString(args[i+1]))
 	}
 
-	fromLeft, err := parseListSide(args[numKeys+1])
+	fromLeft, err := ParseListSide(args[numKeys+1])
 	if err != nil {
 		return nil, false, 0, err
 	}
 
-	count := 1
-	if len(args) == numKeys+2 {
-		return keys, fromLeft, count, nil
+	options := args[numKeys+2:]
+	if len(options) == 0 {
+		return keys, fromLeft, 1, nil
 	}
-	if len(args) != numKeys+4 {
-		return nil, false, 0, errors.New("ERR syntax error")
-	}
-	if strings.ToUpper(argString(args, numKeys+2)) != "COUNT" {
+	if len(options) != 2 || !equalsIgnoreCase(options[0], []byte("COUNT")) {
 		return nil, false, 0, errors.New("ERR syntax error")
 	}
 
-	count, err = parseStrictIntArg(args[numKeys+3])
+	count, err := parseStrictIntArg(options[1])
 	if err != nil {
 		return nil, false, 0, err
 	}
@@ -474,7 +424,8 @@ func parseListMPopArgs(commandName string, args [][]byte) ([]string, bool, int, 
 	return keys, fromLeft, count, nil
 }
 
-func makeListKeyArrayResponse(key string, values []string) *protocol.Response {
+// MakeListKeyArrayResponse encodes the key and values returned by a list pop.
+func MakeListKeyArrayResponse(key string, values []string) *protocol.Response {
 	return protocol.MakeArrayResponses([]*protocol.Response{
 		protocol.MakeBulkString(key),
 		protocol.MakeArray(values),

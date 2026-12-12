@@ -44,7 +44,7 @@ func TestStandaloneSnapshotRoundTrip(t *testing.T) {
 	_, err = first.XAdd("stream", "100-1", []string{"field", "value"}, -1, false)
 	requireSnapshotSuccess(t, err)
 	requireSnapshotSuccess(t, first.XGroupCreate("stream", "group", "0", false))
-	_, err = first.XReadGroup("group", "owner", "stream", ">", 1, 0, false)
+	_, err = first.XReadGroup("group", "owner", "stream", ">", 1, false)
 	requireSnapshotSuccess(t, err)
 
 	expireAt := time.Now().Add(time.Hour).UnixMilli()

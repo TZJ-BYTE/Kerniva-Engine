@@ -34,6 +34,7 @@ func writeAllConn(conn net.Conn, b []byte) error {
 // StdServer 基于标准库 net 的 Redis 服务器
 type StdServer struct {
 	config       *config.Config
+	parseLimits  protocol.ParseLimits
 	listener     net.Listener
 	dbManager    *database.DBManager
 	registry     *command.CommandRegistry
@@ -55,12 +56,10 @@ func NewStdServer(cfg *config.Config) network.Server {
 	// 初始化命令注册表
 	command.InitDefaultCommands()
 	manager, initErr := database.NewDBManagerChecked(cfg)
-	if initErr == nil {
-		command.SetDBManager(manager)
-	}
 
 	return &StdServer{
 		config:      cfg,
+		parseLimits: protocol.ParseLimits{MaxBulkLen: cfg.RespMaxBulkLen, MaxArrayLen: cfg.RespMaxArrayLen},
 		dbManager:   manager,
 		registry:    command.DefaultRegistry,
 		pubsub:      NewPubSubHub(),
@@ -201,7 +200,7 @@ func (s *StdServer) handleConnection(conn net.Conn) {
 		end += n
 
 		for {
-			req, consumed, perr := protocol.ParseOneRequestFast(buf[start:end])
+			req, consumed, perr := s.parseLimits.ParseOneRequestFast(buf[start:end])
 			if perr != nil {
 				if connCtx.enqueueRequest(nil, perr, true) {
 					select {
@@ -306,37 +305,6 @@ func (ctx *ConnectionContext) writeNetConn(conn net.Conn, payload []byte) error 
 	ctx.writeMu.Lock()
 	defer ctx.writeMu.Unlock()
 	return writeAllConn(conn, payload)
-}
-
-// handleSelectCommand 处理 SELECT 命令
-func (s *StdServer) handleSelectCommand(conn net.Conn, ctx *ConnectionContext, args [][]byte) {
-	if len(args) != 1 {
-		resp := protocol.MakeError(fmt.Errorf("ERR wrong number of arguments for 'select' command"))
-		ctx.writeBuf = protocol.AppendResponse(ctx.writeBuf, resp)
-		protocol.ReleaseResponse(resp)
-		return
-	}
-
-	index, err := protocol.ParseInt(args[0])
-	if err != nil {
-		resp := protocol.MakeError(fmt.Errorf("ERR invalid DB index"))
-		ctx.writeBuf = protocol.AppendResponse(ctx.writeBuf, resp)
-		protocol.ReleaseResponse(resp)
-		return
-	}
-
-	newDB, err := s.dbManager.GetDBByIndex(index)
-	if err != nil {
-		resp := protocol.MakeError(fmt.Errorf("ERR DB index is out of range"))
-		ctx.writeBuf = protocol.AppendResponse(ctx.writeBuf, resp)
-		protocol.ReleaseResponse(resp)
-		return
-	}
-
-	ctx.DB = newDB
-	resp := protocol.MakeSimpleString("OK")
-	ctx.writeBuf = protocol.AppendResponse(ctx.writeBuf, resp)
-	protocol.ReleaseResponse(resp)
 }
 
 // Stop 停止服务器

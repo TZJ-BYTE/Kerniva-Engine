@@ -165,15 +165,15 @@ func TestGoLogTTLReadRetainsExclusiveFallbackAcrossDeadline(t *testing.T) {
 	}
 	before := db.goLog.Stats()
 	version := watchKeyForTest(t, db, key)
-	parallel := db.beginKeyOperation(key, false)
-	if parallel {
-		db.endKeyOperation(key, false, parallel)
+	stripe := db.beginKeyRead(key)
+	if stripe != nil {
+		db.endKeyOperation(stripe, false)
 		t.Fatal("Go-log TTL key entered shared lookup")
 	}
 	// Simulate the deadline passing between lock selection and the actual lookup.
 	db.shards[getShardIndex(key)].data[key].ExpireTime = time.Now().Add(-time.Second).UnixMilli()
-	value, exists, err := db.getStringBytesCopyLocked([]byte(key))
-	db.endKeyOperation(key, false, parallel)
+	value, exists, err := db.borrowStringBytes([]byte(key))
+	db.endKeyOperation(stripe, false)
 	if value != nil || exists || err != nil {
 		t.Fatalf("expired lookup = %q, %t, %v", value, exists, err)
 	}

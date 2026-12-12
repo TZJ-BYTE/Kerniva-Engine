@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
-	"github.com/TZJ-BYTE/Kerniva/internal/rustengine"
+	"github.com/TZJ-BYTE/Kerniva/internal/golog"
 )
 
 func TestIncrementalReplicaAppliesVerifiedChanges(t *testing.T) {
@@ -21,7 +21,7 @@ func TestIncrementalReplicaAppliesVerifiedChanges(t *testing.T) {
 	primary := t.TempDir()
 	directory := filepath.Join(primary, dbName(0))
 	writer := openWriter(t, directory)
-	check(t, writer.WriteBatch([]rustengine.WriteOp{
+	check(t, writer.WriteBatch([]golog.WriteOp{
 		stringChange(t, "a", "old", 0), stringChange(t, "b", "old", 0),
 		stringChange(t, "deleted", "old", 0), stringChange(t, "expired", "old", 0),
 		stringChange(t, "untouched", "retained", 0),
@@ -47,7 +47,7 @@ func TestIncrementalReplicaAppliesVerifiedChanges(t *testing.T) {
 	// The sealed records have valid CRCs and sequence numbers. A value that
 	// Go cannot decode must still leave the whole staged update invisible.
 	writer = openWriter(t, directory)
-	check(t, writer.WriteBatch([]rustengine.WriteOp{
+	check(t, writer.WriteBatch([]golog.WriteOp{
 		stringChange(t, "a", "new", 0), stringChange(t, "b", "new", 0),
 		{Key: []byte("deleted"), Delete: true},
 		stringChange(t, "expired", "past deadline", time.Now().Add(-time.Second).UnixMilli()),
@@ -155,9 +155,9 @@ func TestIncrementalReplicaAppliesVerifiedChanges(t *testing.T) {
 	expectGet(t, follower, 1, "a", http.StatusOK, "another database")
 }
 
-func stringChange(t *testing.T, key, value string, expiresAt int64) rustengine.WriteOp {
+func stringChange(t *testing.T, key, value string, expiresAt int64) golog.WriteOp {
 	t.Helper()
 	raw, err := (&datastruct.DataValue{Value: &datastruct.String{Data: value}, ExpireTime: expiresAt}).Serialize()
 	check(t, err)
-	return rustengine.WriteOp{Key: []byte(key), Value: raw}
+	return golog.WriteOp{Key: []byte(key), Value: raw}
 }

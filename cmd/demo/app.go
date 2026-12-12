@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/TZJ-BYTE/Kerniva/internal/latencyclock"
 	"github.com/TZJ-BYTE/Kerniva/internal/respclient"
 )
 
@@ -157,7 +158,7 @@ func (a *application) command(w http.ResponseWriter, r *http.Request) {
 func (a *application) exchange(ctx context.Context, arguments ...string) (respclient.Reply, float64, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	began := clockNow()
+	began := latencyclock.Now()
 	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", a.database)
 	if err != nil {
 		return respclient.Reply{}, 0, err
@@ -171,7 +172,7 @@ func (a *application) exchange(ctx context.Context, arguments ...string) (respcl
 		return respclient.Reply{}, 0, err
 	}
 	reply, err := respclient.ReadReply(bufio.NewReader(conn))
-	return reply, float64(clockElapsed(began)) / float64(time.Microsecond), err
+	return reply, float64(latencyclock.Since(began)) / float64(time.Microsecond), err
 }
 
 func (a *application) serverInfo(w http.ResponseWriter, r *http.Request) {

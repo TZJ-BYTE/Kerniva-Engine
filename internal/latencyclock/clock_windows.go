@@ -1,5 +1,4 @@
-// Command timing follows the platform clock used by scripts/bench.
-package main
+package latencyclock
 
 import (
 	"syscall"
@@ -22,7 +21,8 @@ func readFrequency() int64 {
 	return frequency
 }
 
-func clockNow() int64 {
+// Now returns an opaque reading for use with Since.
+func Now() int64 {
 	var counter int64
 	if ok, _, _ := queryCounter.Call(uintptr(unsafe.Pointer(&counter))); ok == 0 {
 		panic("QueryPerformanceCounter failed")
@@ -30,7 +30,8 @@ func clockNow() int64 {
 	return counter
 }
 
-func clockElapsed(start int64) time.Duration {
-	ticks := clockNow() - start
+// Since returns the elapsed monotonic time since start.
+func Since(start int64) time.Duration {
+	ticks := Now() - start
 	return time.Duration(ticks/counterFrequency)*time.Second + time.Duration(ticks%counterFrequency)*time.Second/time.Duration(counterFrequency)
 }

@@ -135,6 +135,7 @@ def verify(bundle, server):
             ui = Path(__file__).resolve().parents[2] / "scripts/workbench-ui"
             assets_sha = {}
             for path, filename in [("/", "index.html"), ("/app.js", "app.js"), ("/ops.js", "ops.js"),
+                                   ("/experiments.js", "experiments.js"),
                                    ("/instances.js", "instances.js"), ("/instances.css", "instances.css"),
                                    ("/styles.css", "styles.css"), ("/api/replication/experiments", "replication-experiments.json")]:
                 data = fetch(path)

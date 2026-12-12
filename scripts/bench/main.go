@@ -15,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/TZJ-BYTE/Kerniva/internal/latencyclock"
 )
 
 type result struct {
@@ -125,20 +127,20 @@ func measure(address, operation string, clients, requests int) (result, error) {
 				if index >= requests {
 					return
 				}
-				began := clockNow()
+				began := latencyclock.Now()
 				if err := exchange(conn, reader, request, operation, value); err != nil {
 					errors <- err
 					return
 				}
-				latencies[index] = clockElapsed(began)
+				latencies[index] = latencyclock.Since(began)
 			}
 		}(client)
 	}
 	ready.Wait()
-	began := clockNow()
+	began := latencyclock.Now()
 	close(start)
 	done.Wait()
-	elapsed := clockElapsed(began)
+	elapsed := latencyclock.Since(began)
 	close(errors)
 	for err := range errors {
 		return result{}, err

@@ -2,6 +2,7 @@ package command
 
 import (
 	"errors"
+	"math"
 	"strconv"
 	"strings"
 
@@ -9,6 +10,23 @@ import (
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
 	"github.com/TZJ-BYTE/Kerniva/internal/protocol"
 )
+
+func parseScore(s string) (float64, error) {
+	value, err := strconv.ParseFloat(s, 64)
+	if math.IsNaN(value) {
+		return 0, strconv.ErrSyntax
+	}
+	return value, err
+}
+
+func parseScoreRange(args [][]byte) (float64, float64, error) {
+	min, firstErr := parseScore(argString(args, 1))
+	max, lastErr := parseScore(argString(args, 2))
+	if firstErr != nil || lastErr != nil {
+		return 0, 0, errors.New("ERR min or max is not a float")
+	}
+	return min, max, nil
+}
 
 type ZAddCommand struct{}
 
@@ -18,7 +36,7 @@ func (c *ZAddCommand) Execute(db *database.Database, args [][]byte) *protocol.Re
 	}
 	entries := make([]datastruct.ZSetMember, 0, (len(args)-1)/2)
 	for i := 1; i < len(args); i += 2 {
-		score, err := strconv.ParseFloat(argString(args, i), 64)
+		score, err := parseScore(argString(args, i))
 		if err != nil {
 			return protocol.MakeError(errors.New("ERR value is not a valid float"))
 		}
@@ -111,7 +129,7 @@ func (c *ZIncrByCommand) Execute(db *database.Database, args [][]byte) *protocol
 	if len(args) != 3 {
 		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'zincrby' command"))
 	}
-	delta, err := strconv.ParseFloat(argString(args, 1), 64)
+	delta, err := parseScore(argString(args, 1))
 	if err != nil {
 		return protocol.MakeError(errors.New("ERR value is not a valid float"))
 	}
@@ -170,13 +188,9 @@ func (c *ZCountCommand) Execute(db *database.Database, args [][]byte) *protocol.
 	if len(args) != 3 {
 		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'zcount' command"))
 	}
-	min, err := database.ParseZCountBound(argString(args, 1))
+	min, max, err := parseScoreRange(args)
 	if err != nil {
-		return protocol.MakeError(errors.New("ERR min or max is not a float"))
-	}
-	max, err := database.ParseZCountBound(argString(args, 2))
-	if err != nil {
-		return protocol.MakeError(errors.New("ERR min or max is not a float"))
+		return protocol.MakeError(err)
 	}
 	n, err := db.ZCount(argString(args, 0), min, max)
 	if err != nil {
@@ -235,13 +249,9 @@ func executeZRangeByScore(db *database.Database, args [][]byte, reverse bool) *p
 	if len(args) < 3 || len(args) > 4 {
 		return protocol.MakeError(errors.New("ERR wrong number of arguments for '" + name + "' command"))
 	}
-	min, err := database.ParseZCountBound(argString(args, 1))
+	min, max, err := parseScoreRange(args)
 	if err != nil {
-		return protocol.MakeError(errors.New("ERR min or max is not a float"))
-	}
-	max, err := database.ParseZCountBound(argString(args, 2))
-	if err != nil {
-		return protocol.MakeError(errors.New("ERR min or max is not a float"))
+		return protocol.MakeError(err)
 	}
 	withScores := false
 	if len(args) == 4 {
@@ -321,13 +331,9 @@ func (c *ZRemRangeByScoreCommand) Execute(db *database.Database, args [][]byte) 
 	if len(args) != 3 {
 		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'zremrangebyscore' command"))
 	}
-	min, err := database.ParseZCountBound(argString(args, 1))
+	min, max, err := parseScoreRange(args)
 	if err != nil {
-		return protocol.MakeError(errors.New("ERR min or max is not a float"))
-	}
-	max, err := database.ParseZCountBound(argString(args, 2))
-	if err != nil {
-		return protocol.MakeError(errors.New("ERR min or max is not a float"))
+		return protocol.MakeError(err)
 	}
 	n, err := db.ZRemRangeByScore(argString(args, 0), min, max)
 	if err != nil {
@@ -368,44 +374,15 @@ func (c *ZScanCommand) Execute(db *database.Database, args [][]byte) *protocol.R
 	if len(args) < 2 {
 		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'zscan' command"))
 	}
-	cursor, err := protocol.ParseInt(args[1])
-	if err != nil || cursor < 0 {
-		return protocol.MakeError(errors.New("ERR invalid cursor"))
-	}
-	pattern := "*"
-	count := 10
-	for i := 2; i < len(args); i++ {
-		switch {
-		case equalsIgnoreCase(args[i], []byte("MATCH")):
-			if i+1 >= len(args) {
-				return protocol.MakeError(errors.New("ERR syntax error"))
-			}
-			pattern = argString(args, i+1)
-			i++
-		case equalsIgnoreCase(args[i], []byte("COUNT")):
-			if i+1 >= len(args) {
-				return protocol.MakeError(errors.New("ERR syntax error"))
-			}
-			n, err := protocol.ParseInt(args[i+1])
-			if err != nil || n < 0 {
-				return protocol.MakeError(errors.New("ERR value is not an integer or out of range"))
-			}
-			if n > 0 {
-				count = n
-			}
-			i++
-		default:
-			return protocol.MakeError(errors.New("ERR syntax error"))
-		}
+	cursor, pattern, count, err := parseScanArgs(args[1:])
+	if err != nil {
+		return protocol.MakeError(err)
 	}
 	nextCursor, values, err := db.ZScan(argString(args, 0), cursor, pattern, count)
 	if err != nil {
 		return protocol.MakeError(err)
 	}
-	return protocol.MakeArrayResponses([]*protocol.Response{
-		protocol.MakeBulkString(strconv.Itoa(nextCursor)),
-		protocol.MakeArray(values),
-	})
+	return scanResponse(nextCursor, values)
 }
 
 type ZUnionCommand struct{}
@@ -509,39 +486,33 @@ func parseZSetAggregateSpec(args [][]byte, offset int, commandName string, allow
 	if err != nil || numKeys < 1 {
 		return nil, nil, "", false, protocol.MakeError(errors.New("ERR numkeys should be greater than 0"))
 	}
-	if len(args) < offset+1+numKeys {
+	if numKeys > len(args)-offset-1 {
 		return nil, nil, "", false, protocol.MakeError(errors.New("ERR wrong number of arguments for '" + commandName + "' command"))
 	}
 
-	keys := make([]string, numKeys)
-	for i := 0; i < numKeys; i++ {
-		keys[i] = argString(args, offset+1+i)
-	}
+	keysEnd := offset + 1 + numKeys
+	keys := byteArgsToStrings(args[offset+1 : keysEnd])
 
-	weights := make([]float64, numKeys)
-	for i := range weights {
-		weights[i] = 1
-	}
+	var weights []float64
 	aggregate := "SUM"
 	withScores := false
 
-	seenWeights := false
 	seenAggregate := false
-	idx := offset + 1 + numKeys
+	idx := keysEnd
 	for idx < len(args) {
 		switch {
 		case equalsIgnoreCase(args[idx], []byte("WEIGHTS")):
-			if !allowAggregate || seenWeights || idx+numKeys >= len(args) {
+			if !allowAggregate || weights != nil || numKeys > len(args)-idx-1 {
 				return nil, nil, "", false, protocol.MakeError(errors.New("ERR syntax error"))
 			}
+			weights = make([]float64, numKeys)
 			for i := 0; i < numKeys; i++ {
-				weight, err := strconv.ParseFloat(argString(args, idx+1+i), 64)
+				weight, err := parseScore(argString(args, idx+1+i))
 				if err != nil {
 					return nil, nil, "", false, protocol.MakeError(errors.New("ERR weight value is not a float"))
 				}
 				weights[i] = weight
 			}
-			seenWeights = true
 			idx += numKeys + 1
 		case equalsIgnoreCase(args[idx], []byte("AGGREGATE")):
 			if !allowAggregate || seenAggregate || idx+1 >= len(args) {

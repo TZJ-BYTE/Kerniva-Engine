@@ -18,36 +18,35 @@ import (
 )
 
 type GnetServer struct {
-	config    *config.Config
-	dbManager *database.DBManager
-	registry  *command.CommandRegistry
-	pubsub    *PubSubHub
-	eng       gnet.Engine
-	ctx       context.Context
-	cancel    context.CancelFunc
-	workers   sync.WaitGroup
-	lifecycle sync.Mutex
-	stopOnce  sync.Once
-	stopErr   error
-	initErr   error
-	booted    bool
+	config      *config.Config
+	parseLimits protocol.ParseLimits
+	dbManager   *database.DBManager
+	registry    *command.CommandRegistry
+	pubsub      *PubSubHub
+	eng         gnet.Engine
+	ctx         context.Context
+	cancel      context.CancelFunc
+	workers     sync.WaitGroup
+	lifecycle   sync.Mutex
+	stopOnce    sync.Once
+	stopErr     error
+	initErr     error
+	booted      bool
 }
 
 func NewGnetServer(cfg *config.Config) network.Server {
 	ctx, cancel := context.WithCancel(context.Background())
 	command.InitDefaultCommands()
 	manager, initErr := database.NewDBManagerChecked(cfg)
-	if initErr == nil {
-		command.SetDBManager(manager)
-	}
 	return &GnetServer{
-		ctx:       ctx,
-		cancel:    cancel,
-		initErr:   initErr,
-		config:    cfg,
-		dbManager: manager,
-		registry:  command.DefaultRegistry,
-		pubsub:    NewPubSubHub(),
+		ctx:         ctx,
+		cancel:      cancel,
+		initErr:     initErr,
+		config:      cfg,
+		parseLimits: protocol.ParseLimits{MaxBulkLen: cfg.RespMaxBulkLen, MaxArrayLen: cfg.RespMaxArrayLen},
+		dbManager:   manager,
+		registry:    command.DefaultRegistry,
+		pubsub:      NewPubSubHub(),
 	}
 }
 
@@ -167,7 +166,7 @@ func (s *GnetServer) OnTraffic(c gnet.Conn) gnet.Action {
 			connCtx.needsWake.Store(true)
 			break
 		}
-		req, n, err := protocol.ParseOneRequestFast(data[offset:])
+		req, n, err := s.parseLimits.ParseOneRequestFast(data[offset:])
 		if err != nil {
 			logger.Error("Parser error: %v", err)
 			if !connCtx.enqueueRequest(nil, err, false) {
@@ -207,39 +206,6 @@ func (s *GnetServer) OnTraffic(c gnet.Conn) gnet.Action {
 	}
 
 	return gnet.None
-}
-
-// handleSelectCommand 处理 SELECT 命令
-func (s *GnetServer) handleSelectCommand(c gnet.Conn, ctx *ConnectionContext, args [][]byte) {
-	if len(args) != 1 {
-		resp := protocol.MakeError(fmt.Errorf("ERR wrong number of arguments for 'select' command"))
-		ctx.writeBuf = protocol.AppendResponse(ctx.writeBuf, resp)
-		protocol.ReleaseResponse(resp)
-		return
-	}
-
-	index, err := protocol.ParseInt(args[0])
-	if err != nil {
-		resp := protocol.MakeError(fmt.Errorf("ERR invalid DB index"))
-		ctx.writeBuf = protocol.AppendResponse(ctx.writeBuf, resp)
-		protocol.ReleaseResponse(resp)
-		return
-	}
-
-	// 使用 GetDBByIndex 验证索引有效性，但不改变全局 currentDB
-	db, err := s.dbManager.GetDBByIndex(index)
-	if err == nil {
-		// 更新当前连接的上下文
-		ctx.DB = db
-
-		resp := protocol.MakeSimpleString("OK")
-		ctx.writeBuf = protocol.AppendResponse(ctx.writeBuf, resp)
-		protocol.ReleaseResponse(resp)
-	} else {
-		resp := protocol.MakeError(fmt.Errorf("ERR DB index is out of range"))
-		ctx.writeBuf = protocol.AppendResponse(ctx.writeBuf, resp)
-		protocol.ReleaseResponse(resp)
-	}
 }
 
 type gnetPubSubWriter struct {

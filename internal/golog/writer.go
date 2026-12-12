@@ -273,20 +273,20 @@ func truncateAndSync(file activeFile, size uint64) error {
 	return file.Sync()
 }
 
-func (w *Writer) WriteBatch(operations []rustengine.WriteOp) error {
+func (w *Writer) WriteBatch(operations []WriteOp) error {
 	return w.append(operations, false, nil)
 }
 
-func (w *Writer) WriteBatchTraced(operations []rustengine.WriteOp, row *writetrace.Request) error {
+func (w *Writer) WriteBatchTraced(operations []WriteOp, row *writetrace.Request) error {
 	return w.append(operations, false, row)
 }
 
 func (w *Writer) Put(key, value []byte) error {
-	return w.WriteBatch([]rustengine.WriteOp{{Key: key, Value: value}})
+	return w.WriteBatch([]WriteOp{{Key: key, Value: value}})
 }
 
 func (w *Writer) Delete(key []byte) error {
-	return w.WriteBatch([]rustengine.WriteOp{{Key: key, Delete: true}})
+	return w.WriteBatch([]WriteOp{{Key: key, Delete: true}})
 }
 
 func (w *Writer) Reset() error {
@@ -306,7 +306,7 @@ func (w *Writer) Seal() error {
 	return w.sealLocked()
 }
 
-func (w *Writer) append(operations []rustengine.WriteOp, reset bool, row *writetrace.Request) error {
+func (w *Writer) append(operations []WriteOp, reset bool, row *writetrace.Request) error {
 	if w.writes != nil {
 		return w.enqueueWrite(operations, reset, row)
 	}
@@ -333,7 +333,7 @@ func (w *Writer) append(operations []rustengine.WriteOp, reset bool, row *writet
 
 // appendLocked takes one request and as many complete following requests as
 // fit in the same sync. The caller retains the suffix for the next append.
-func (w *Writer) appendLocked(operations []rustengine.WriteOp, reset bool, following []*writeRequest, trace *writetrace.Batch) (int, error) {
+func (w *Writer) appendLocked(operations []WriteOp, reset bool, following []*writeRequest, trace *writetrace.Batch) (int, error) {
 	if w.closed {
 		return len(following) + 1, errWriterClosed
 	}
@@ -542,7 +542,7 @@ func (w *Writer) Close() error {
 	return w.closeErr
 }
 
-func encodeFrame(scratch []byte, sequence uint64, operations []rustengine.WriteOp, reset bool) ([]byte, error) {
+func encodeFrame(scratch []byte, sequence uint64, operations []WriteOp, reset bool) ([]byte, error) {
 	payload, err := batchPayloadSize(operations, reset)
 	if err != nil {
 		return nil, err
@@ -550,7 +550,7 @@ func encodeFrame(scratch []byte, sequence uint64, operations []rustengine.WriteO
 	return appendFrame(scratch[:0], sequence, operations, reset, payload), nil
 }
 
-func batchPayloadSize(operations []rustengine.WriteOp, reset bool) (int, error) {
+func batchPayloadSize(operations []WriteOp, reset bool) (int, error) {
 	payloadSize := batchHeaderBytes
 	count := len(operations)
 	if reset {
@@ -581,7 +581,7 @@ func batchPayloadSize(operations []rustengine.WriteOp, reset bool) (int, error) 
 	return payloadSize, nil
 }
 
-func appendFrame(frames []byte, sequence uint64, operations []rustengine.WriteOp, reset bool, payloadSize int) []byte {
+func appendFrame(frames []byte, sequence uint64, operations []WriteOp, reset bool, payloadSize int) []byte {
 	start := len(frames)
 	needed := start + frameHeaderBytes + payloadSize
 	if cap(frames) < needed {

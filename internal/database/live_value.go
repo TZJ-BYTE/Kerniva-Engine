@@ -1,10 +1,52 @@
 package database
 
 import (
+	"errors"
 	"strings"
 
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
 )
+
+var errWrongType = errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
+
+// borrowValue returns a read-only view while the caller holds operationMu
+// exclusively. Do not retain it after unlocking or return its mutable storage.
+func borrowValue[T any](db *Database, key string) (*T, error) {
+	if db.closed {
+		return nil, errDatabaseClosed
+	}
+	dv, exists := db.getLiveValue(key)
+	if !exists {
+		return nil, nil
+	}
+	value, ok := dv.Value.(*T)
+	if !ok {
+		return nil, errWrongType
+	}
+	return value, nil
+}
+
+// lockExisting loads a live value under an exclusive mutation. getLiveValue
+// captures the original for rollback. The shard is locked only on a hit, and
+// the caller must unlock it before recording the change.
+func lockExisting[T any](db *Database, key string) (*shard, *datastruct.DataValue, *T, error) {
+	dv, exists := db.getLiveValue(key)
+	if !exists {
+		return nil, nil, nil, nil
+	}
+	sh := &db.shards[getShardIndex(key)]
+	sh.lock.Lock()
+	if dv.IsExpired() {
+		sh.lock.Unlock()
+		return nil, nil, nil, nil
+	}
+	value, ok := dv.Value.(*T)
+	if !ok || value == nil {
+		sh.lock.Unlock()
+		return nil, nil, nil, errWrongType
+	}
+	return sh, dv, value, nil
+}
 
 func (db *Database) getLiveValue(key string) (*datastruct.DataValue, bool) {
 	if db == nil {

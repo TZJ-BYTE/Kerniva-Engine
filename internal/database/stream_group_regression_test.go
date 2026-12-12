@@ -24,10 +24,10 @@ func TestReadGroupHistoryUsesCurrentConsumerPending(t *testing.T) {
 	if _, err := db.XAdd("stream", "1002-0", []string{"field", "third"}, -1, false); err != nil {
 		t.Fatal(err)
 	}
-	if entries, err := db.XReadGroup("group", "other", "stream", ">", 1, 0, false); err != nil || len(entries) != 1 || entries[0].ID != "1001-0" {
+	if entries, err := db.XReadGroup("group", "other", "stream", ">", 1, false); err != nil || len(entries) != 1 || entries[0].ID != "1001-0" {
 		t.Fatalf("other consumer = %v, %v", entries, err)
 	}
-	entries, err := db.XReadGroup("group", "consumer", "stream", "0", 0, 1000, true)
+	entries, err := db.XReadGroup("group", "consumer", "stream", "0", 0, true)
 	if err != nil || len(entries) != 1 || entries[0].ID != "1000-0" {
 		t.Fatalf("history = %v, %v", entries, err)
 	}
@@ -39,7 +39,7 @@ func TestReadGroupHistoryUsesCurrentConsumerPending(t *testing.T) {
 		t.Fatal(err)
 	}
 	db = reopenColdStreamDatabase(t, cfg)
-	entries, err = db.XReadGroup("group", "consumer", "stream", "0-0", 0, 0, false)
+	entries, err = db.XReadGroup("group", "consumer", "stream", "0-0", 0, false)
 	if err != nil || len(entries) != 1 || entries[0].ID != "1000-0" {
 		t.Fatalf("reopened history = %v, %v", entries, err)
 	}
@@ -50,10 +50,10 @@ func TestReadGroupHistoryUsesCurrentConsumerPending(t *testing.T) {
 	if count, err := db.XAck("stream", "group", []string{"1000-0"}); err != nil || count != 1 {
 		t.Fatalf("ack = %d, %v", count, err)
 	}
-	if entries, err := db.XReadGroup("group", "consumer", "stream", "0", 0, 0, false); err != nil || len(entries) != 0 {
+	if entries, err := db.XReadGroup("group", "consumer", "stream", "0", 0, false); err != nil || len(entries) != 0 {
 		t.Fatalf("acknowledged history = %v, %v", entries, err)
 	}
-	if entries, err := db.XReadGroup("group", "consumer", "stream", ">", 0, 0, false); err != nil || len(entries) != 1 || entries[0].ID != "1002-0" {
+	if entries, err := db.XReadGroup("group", "consumer", "stream", ">", 0, false); err != nil || len(entries) != 1 || entries[0].ID != "1002-0" {
 		t.Fatalf("new messages after history = %v, %v", entries, err)
 	}
 }
@@ -67,7 +67,7 @@ func TestReadGroupDeletedPendingPayloadIsNil(t *testing.T) {
 		t.Fatal(err)
 	}
 	db = reopenColdStreamDatabase(t, cfg)
-	entries, err := db.XReadGroup("group", "consumer", "stream", "0", 0, 0, true)
+	entries, err := db.XReadGroup("group", "consumer", "stream", "0", 0, true)
 	if err != nil || len(entries) != 1 || entries[0].ID != "1000-0" || entries[0].Fields != nil {
 		t.Fatalf("deleted pending history = %#v, %v", entries, err)
 	}
@@ -97,7 +97,7 @@ func TestGroupSetIDValidatesBeforeMutationAndResolvesDollar(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireGroupState(t, db, "1001-0", 1)
-	if _, err := db.XReadGroup("group", "consumer", "stream", "$", 0, 0, false); err == nil {
+	if _, err := db.XReadGroup("group", "consumer", "stream", "$", 0, false); err == nil {
 		t.Fatal("XREADGROUP accepted $")
 	}
 	if err := db.XGroupCreate("invalid", "group", "bad-id", true); err == nil || db.Exists("invalid") {
@@ -110,7 +110,7 @@ func TestReadGroupResetUpdatesExistingPendingOwner(t *testing.T) {
 	if err := db.XGroupSetID("stream", "group", "0"); err != nil {
 		t.Fatal(err)
 	}
-	entries, err := db.XReadGroup("group", "new-owner", "stream", ">", 1, 0, false)
+	entries, err := db.XReadGroup("group", "new-owner", "stream", ">", 1, false)
 	if err != nil || len(entries) != 1 || entries[0].ID != "1000-0" {
 		t.Fatalf("read after reset = %v, %v", entries, err)
 	}
@@ -118,7 +118,7 @@ func TestReadGroupResetUpdatesExistingPendingOwner(t *testing.T) {
 	if pending := group.FindPelEntry("1000-0"); pending.ConsumerName != "new-owner" || pending.DeliveryCount != 1 {
 		t.Fatalf("reassigned pending = %#v", pending)
 	}
-	if history, err := db.XReadGroup("group", "consumer", "stream", "0", 0, 0, false); err != nil || len(history) != 0 {
+	if history, err := db.XReadGroup("group", "consumer", "stream", "0", 0, false); err != nil || len(history) != 0 {
 		t.Fatalf("previous owner history = %v, %v", history, err)
 	}
 }
@@ -138,12 +138,52 @@ func TestReadGroupDeduplicatesLegacyPersistedPending(t *testing.T) {
 		t.Fatal(err)
 	}
 	db = reopenColdStreamDatabase(t, cfg)
-	entries, err := db.XReadGroup("group", "latest-owner", "stream", "0", 0, 0, false)
+	entries, err := db.XReadGroup("group", "latest-owner", "stream", "0", 0, false)
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("legacy history = %v, %v", entries, err)
 	}
 	group = requireGroupState(t, db, "1000-0", 1)
 	if pending := group.Pel[0]; pending.ConsumerName != "latest-owner" || pending.DeliveryCount != 2 {
 		t.Fatalf("normalized pending = %#v", pending)
+	}
+}
+
+func TestReadGroupPublishesOncePerEmptyRequest(t *testing.T) {
+	db, _ := persistentStreamDatabase(t)
+	const key = "stream"
+	const group = "group"
+	const consumer = "new-consumer"
+	if err := db.XGroupSetID(key, group, "$"); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err := db.XReadGroup(group, consumer, key, ">", 1, false); err != nil || len(entries) != 0 {
+		t.Fatalf("register empty consumer = %v, %v", entries, err)
+	}
+	if requireGroupState(t, db, "1001-0", 1).FindConsumer(consumer) == nil {
+		t.Fatal("empty read did not register new consumer")
+	}
+	version := watchKeyForTest(t, db, key)
+	sequence := db.goLog.Stats().LastSequence
+	if entries, err := db.XReadGroup(group, consumer, key, ">", 1, false); err != nil || len(entries) != 0 {
+		t.Fatalf("new request = %v, %v", entries, err)
+	}
+	version++
+	sequence++
+	changed := db.ChangeChannel()
+	for i := 0; i < 3; i++ {
+		if entries, err := db.XReadGroupAttempt(group, consumer, key, ">", 1, false, true); err != nil || len(entries) != 0 {
+			t.Fatalf("empty read = %v, %v", entries, err)
+		}
+	}
+	if got := db.goLog.Stats().LastSequence; got != sequence {
+		t.Errorf("request with retries changed WAL sequence from %d to %d", sequence, got)
+	}
+	if got := db.KeyVersion(key); got != version {
+		t.Errorf("request with retries changed WATCH version from %d to %d", version, got)
+	}
+	select {
+	case <-changed:
+		t.Error("empty retries notified blocked readers")
+	default:
 	}
 }

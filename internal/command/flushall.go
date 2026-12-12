@@ -9,11 +9,11 @@ import (
 
 type FlushAllCommand struct{}
 
-func (c *FlushAllCommand) Execute(_ *database.Database, args [][]byte) *protocol.Response {
+func (c *FlushAllCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
 	if len(args) != 0 {
 		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'flushall' command"))
 	}
-	m := getDBManager()
+	m := db.Manager()
 	if m == nil {
 		return protocol.MakeError(errors.New("ERR DB manager not available"))
 	}

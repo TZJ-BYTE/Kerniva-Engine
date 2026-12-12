@@ -18,7 +18,12 @@ func (db *Database) getExpireTimeLocked(key string) (int64, bool) {
 	return dv.ExpireTime, true
 }
 
-func (db *Database) renameLocked(oldKey, newKey string, nx bool) (bool, error) {
+func (db *Database) Rename(oldKey, newKey string, nx bool) (_ bool, err error) {
+	if err = db.lockMutation(); err != nil {
+		return
+	}
+	defer db.unlockMutation(&err)
+
 	if oldKey == newKey {
 		if nx {
 			return false, nil
@@ -33,138 +38,51 @@ func (db *Database) renameLocked(oldKey, newKey string, nx bool) (bool, error) {
 	db.getLiveValue(oldKey)
 	db.getLiveValue(newKey)
 
-	oldIdx := getShardIndex(oldKey)
-	newIdx := getShardIndex(newKey)
-	first := oldIdx
-	second := newIdx
-	if first > second {
-		first, second = second, first
-	}
-	s1 := &db.shards[first]
-	s2 := &db.shards[second]
-	if first == second {
-		s2 = s1
-	}
-
-	var memDelta int64
-	var encodedValue []byte
-	var doPut bool
-	var doDeleteOld bool
-	var stableNewKey string
-	var serErr error
-
-	s1.lock.Lock()
-	if s2 != s1 {
-		s2.lock.Lock()
-	}
-
+	shards := db.lockShardPair(oldKey, newKey)
+	defer shards.unlock()
 	now := time.Now().UnixMilli()
 
-	oldShard := &db.shards[oldIdx]
-	newShard := &db.shards[newIdx]
-	oldVal, oldExists := oldShard.data[oldKey]
+	oldVal, oldExists := shards.source.data[oldKey]
 	if !oldExists || oldVal == nil || (oldVal.ExpireTime > 0 && now > oldVal.ExpireTime) {
-		if s2 != s1 {
-			s2.lock.Unlock()
-		}
-		s1.lock.Unlock()
 		return false, errors.New("ERR no such key")
 	}
 
 	if nx {
-		if nv, ok := newShard.data[newKey]; ok && nv != nil && !(nv.ExpireTime > 0 && now > nv.ExpireTime) {
-			if s2 != s1 {
-				s2.lock.Unlock()
-			}
-			s1.lock.Unlock()
+		if nv, ok := shards.destination.data[newKey]; ok && nv != nil && !(nv.ExpireTime > 0 && now > nv.ExpireTime) {
 			return false, nil
 		}
 	}
 
-	if newShard.data == nil {
-		newShard.data = make(map[string]*datastruct.DataValue)
+	if shards.destination.data == nil {
+		shards.destination.data = make(map[string]*datastruct.DataValue)
 	}
 
-	newVal, newExists := newShard.data[newKey]
-	var newOldSize int64
-	if newVal != nil {
-		newOldSize = newVal.ApproximateSize()
-	}
+	delete(shards.source.data, oldKey)
+	shards.destination.data[strings.Clone(newKey)] = oldVal
 
-	delete(oldShard.data, oldKey)
-
-	stableNewKey = strings.Clone(newKey)
-	if !newExists {
-		memDelta += int64(len(stableNewKey))
+	if err := db.recordChange(oldKey, nil); err != nil {
+		return false, err
 	}
-	newShard.data[stableNewKey] = oldVal
-
-	if newExists {
-		memDelta -= newOldSize
+	if err := db.recordChange(newKey, oldVal); err != nil {
+		return false, err
 	}
-	memDelta += -int64(len(oldKey))
-
-	if db.hasPersistence() {
-		b, err := oldVal.Serialize()
-		if err == nil {
-			encodedValue = b
-			doPut = true
-			doDeleteOld = true
-		} else {
-			serErr = err
-		}
-	}
-
-	if s2 != s1 {
-		s2.lock.Unlock()
-	}
-	s1.lock.Unlock()
-
-	if memDelta != 0 {
-		db.updateMemoryUsage(memDelta)
-	}
-	if serErr != nil {
-		db.recordPersistenceError(serErr)
-		return false, serErr
-	}
-	if doDeleteOld {
-		if err := db.persistenceDelete(oldKey); err != nil {
-			return false, err
-		}
-	}
-	if doPut {
-		if err := db.persistencePut(stableNewKey, encodedValue); err != nil {
-			return false, err
-		}
-	}
-	db.BumpKeyVersions(oldKey, stableNewKey)
-
 	return true, nil
 }
 
-func (db *Database) expireLocked(key string, milliseconds int64) bool {
-	ok, err := db.expireAt(key, time.Now().UnixMilli()+milliseconds)
-	if err != nil {
-		db.recordPersistenceError(err)
-		logger.Warn("Failed to set expire for key %s: %v", key, err)
-		return false
+func relativeExpiry(now, ttl int64) (int64, error) {
+	deadline, ok := checkedInteger(now, ttl, false)
+	if !ok {
+		return 0, errors.New("ERR value is not an integer or out of range")
 	}
-	return ok
+	return deadline, nil
 }
 
-func (db *Database) expireWithOptionLocked(key string, milliseconds int64, option string) (bool, error) {
-	return db.expireAtWithOption(key, time.Now().UnixMilli()+milliseconds, option)
-}
+func (db *Database) Persist(key string) (_ bool, err error) {
+	if err = db.lockMutation(); err != nil {
+		return
+	}
+	defer db.unlockMutation(&err)
 
-func (db *Database) pExpireAtLocked(key string, expireAtMs int64) (bool, error) {
-	return db.expireAt(key, expireAtMs)
-}
-
-func (db *Database) pExpireAtWithOptionLocked(key string, expireAtMs int64, option string) (bool, error) {
-	return db.expireAtWithOption(key, expireAtMs, option)
-}
-
-func (db *Database) persistLocked(key string) (bool, error) {
 	db.getLiveValue(key)
 
 	sh := db.getShard(key)
@@ -182,27 +100,17 @@ func (db *Database) persistLocked(key string) (bool, error) {
 	dv.ExpireTime = 0
 	dv.LastAccessedAt = time.Now().UnixMilli()
 
-	var serErr error
-	var encodedValue []byte
-	if db.hasPersistence() {
-		encodedValue, serErr = dv.Serialize()
-	}
 	sh.lock.Unlock()
 
-	if serErr != nil {
-		db.recordPersistenceError(serErr)
-		return true, serErr
-	}
-	if encodedValue != nil {
-		if err := db.persistencePut(key, encodedValue); err != nil {
-			return true, err
-		}
-	}
-	db.BumpKeyVersions(key)
-	return true, nil
+	return true, db.recordChange(key, dv)
 }
 
-func (db *Database) typeOfLocked(key string) string {
+func (db *Database) TypeOf(key string) string {
+	if db.lockOpen() != nil {
+		return ""
+	}
+	defer db.operationMu.Unlock()
+
 	dv, exists := db.getLiveValue(key)
 	if !exists {
 		return "none"
@@ -227,24 +135,9 @@ func (db *Database) expireAt(key string, expireAtMs int64) (bool, error) {
 	dv.ExpireTime = expireAtMs
 	dv.LastAccessedAt = time.Now().UnixMilli()
 
-	var serErr error
-	var encodedValue []byte
-	if db.hasPersistence() {
-		encodedValue, serErr = dv.Serialize()
-	}
 	sh.lock.Unlock()
 
-	if serErr != nil {
-		db.recordPersistenceError(serErr)
-		return true, serErr
-	}
-	if encodedValue != nil {
-		if err := db.persistencePut(key, encodedValue); err != nil {
-			return true, err
-		}
-	}
-	db.BumpKeyVersions(key)
-	return true, nil
+	return true, db.recordChange(key, dv)
 }
 
 func (db *Database) expireAtWithOption(key string, expireAtMs int64, option string) (bool, error) {
@@ -293,7 +186,12 @@ func (db *Database) expireAtWithOption(key string, expireAtMs int64, option stri
 	return db.expireAt(key, expireAtMs)
 }
 
-func (db *Database) dumpValueLocked(key string) ([]byte, bool, error) {
+func (db *Database) DumpValue(key string) ([]byte, bool, error) {
+	if err := db.lockOpen(); err != nil {
+		return nil, false, err
+	}
+	defer db.operationMu.Unlock()
+
 	dv, exists := db.getLiveValue(key)
 	if !exists || dv == nil {
 		return nil, false, nil
@@ -305,7 +203,14 @@ func (db *Database) dumpValueLocked(key string) ([]byte, bool, error) {
 	return data, true, nil
 }
 
-func (db *Database) restoreSerializedValueLocked(key string, payload []byte, ttlMs int64, replace bool) error {
+func (db *Database) restoreSerializedValue(key string, payload []byte, ttlMs int64, replace, absolute bool) (err error) {
+	if err = db.lockMutation(); err != nil {
+		return
+	}
+	defer db.unlockMutation(&err)
+	if absolute && ttlMs != 0 && ttlMs <= time.Now().UnixMilli() {
+		return errors.New("ERR invalid expire time in 'restore' command")
+	}
 	if !replace && db.existsLocked(key) {
 		return errors.New("BUSYKEY Target key name already exists.")
 	}
@@ -317,15 +222,17 @@ func (db *Database) restoreSerializedValueLocked(key string, payload []byte, ttl
 
 	now := time.Now().UnixMilli()
 	dv.LastAccessedAt = now
-	if ttlMs >= 0 {
-		if ttlMs == 0 {
-			dv.ExpireTime = 0
-		} else {
-			dv.ExpireTime = now + ttlMs
+	if ttlMs > 0 && !absolute {
+		ttlMs, err = relativeExpiry(now, ttlMs)
+		if err != nil {
+			return err
 		}
 	}
+	if ttlMs >= 0 { // A negative TTL keeps the serialized deadline for COPY.
+		dv.ExpireTime = ttlMs
+	}
 
-	return db.setLocked(key, dv)
+	return db.storeOwnedValue(key, dv)
 }
 
 func (db *Database) CopyKeyTo(target *Database, sourceKey, targetKey string, replace bool) (bool, error) {
@@ -351,7 +258,12 @@ func (db *Database) CopyKeyTo(target *Database, sourceKey, targetKey string, rep
 	return true, nil
 }
 
-func (db *Database) touchLocked(key string) (bool, error) {
+func (db *Database) Touch(key string) (_ bool, err error) {
+	if err = db.lockMutation(); err != nil {
+		return
+	}
+	defer db.unlockMutation(&err)
+
 	db.getLiveValue(key)
 
 	sh := db.getShard(key)
@@ -364,26 +276,17 @@ func (db *Database) touchLocked(key string) (bool, error) {
 
 	dv.LastAccessedAt = time.Now().UnixMilli()
 
-	var serErr error
-	var encodedValue []byte
-	if db.hasPersistence() {
-		encodedValue, serErr = dv.Serialize()
-	}
 	sh.lock.Unlock()
 
-	if serErr != nil {
-		db.recordPersistenceError(serErr)
-		return true, serErr
-	}
-	if encodedValue != nil {
-		if err := db.persistencePut(key, encodedValue); err != nil {
-			return true, err
-		}
-	}
-	return true, nil
+	return true, db.persistValue(key, dv)
 }
 
-func (db *Database) randomKeyLocked() (string, bool) {
+func (db *Database) RandomKey() (string, bool) {
+	if db.lockOpen() != nil {
+		return "", false
+	}
+	defer db.operationMu.Unlock()
+
 	keys := db.keysLocked()
 	if len(keys) == 0 {
 		return "", false
@@ -392,168 +295,50 @@ func (db *Database) randomKeyLocked() (string, bool) {
 }
 
 func (db *Database) GetExpireTime(key string) (result0 int64, result1 bool) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
+	if db.lockOpen() != nil {
 		return
 	}
+	defer db.operationMu.Unlock()
 	return db.getExpireTimeLocked(key)
 }
 
-func (db *Database) Rename(oldKey, newKey string, nx bool) (result0 bool, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
+func (db *Database) Expire(key string, milliseconds int64) bool {
+	ok, err := db.ExpireWithOption(key, milliseconds, "")
+	if err != nil && err != errDatabaseClosed {
+		logger.Warn("Failed to set expire for key %s: %v", key, err)
 	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.renameLocked(oldKey, newKey, nx)
+	return err == nil && ok
 }
 
-func (db *Database) Expire(key string, milliseconds int64) (result0 bool) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
+func (db *Database) ExpireWithOption(key string, milliseconds int64, option string) (ok bool, err error) {
+	if err = db.lockMutation(); err != nil {
 		return
 	}
-
-	db.beginMutation()
-	defer func() {
-		if commitErr := db.finishMutation(nil); commitErr != nil {
-			var zero0 bool
-			result0 = zero0
-		}
-	}()
-
-	return db.expireLocked(key, milliseconds)
+	defer db.unlockMutation(&err)
+	deadline, err := relativeExpiry(time.Now().UnixMilli(), milliseconds)
+	if err != nil {
+		return false, err
+	}
+	return db.expireAtWithOption(key, deadline, option)
 }
 
-func (db *Database) ExpireWithOption(key string, milliseconds int64, option string) (result0 bool, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.expireWithOptionLocked(key, milliseconds, option)
+func (db *Database) PExpireAt(key string, expireAtMs int64) (bool, error) {
+	return db.PExpireAtWithOption(key, expireAtMs, "")
 }
 
-func (db *Database) PExpireAt(key string, expireAtMs int64) (result0 bool, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
+func (db *Database) PExpireAtWithOption(key string, expireAtMs int64, option string) (ok bool, err error) {
+	if err = db.lockMutation(); err != nil {
 		return
 	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.pExpireAtLocked(key, expireAtMs)
+	defer db.unlockMutation(&err)
+	return db.expireAtWithOption(key, expireAtMs, option)
 }
 
-func (db *Database) PExpireAtWithOption(key string, expireAtMs int64, option string) (result0 bool, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.pExpireAtWithOptionLocked(key, expireAtMs, option)
+func (db *Database) RestoreSerializedValue(key string, payload []byte, ttlMs int64, replace bool) error {
+	return db.restoreSerializedValue(key, payload, ttlMs, replace, false)
 }
 
-func (db *Database) Persist(key string) (result0 bool, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.persistLocked(key)
-}
-
-func (db *Database) TypeOf(key string) (result0 string) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		return
-	}
-	return db.typeOfLocked(key)
-}
-
-func (db *Database) DumpValue(key string) (result0 []byte, result1 bool, err error) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-	return db.dumpValueLocked(key)
-}
-
-func (db *Database) RestoreSerializedValue(key string, payload []byte, ttlMs int64, replace bool) (err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.restoreSerializedValueLocked(key, payload, ttlMs, replace)
-}
-
-func (db *Database) Touch(key string) (result0 bool, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.touchLocked(key)
-}
-
-func (db *Database) RandomKey() (result0 string, result1 bool) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		return
-	}
-	return db.randomKeyLocked()
+// RestoreSerializedValueAt preserves an absolute deadline across decoding and lock waits.
+func (db *Database) RestoreSerializedValueAt(key string, payload []byte, deadline int64, replace bool) error {
+	return db.restoreSerializedValue(key, payload, deadline, replace, true)
 }

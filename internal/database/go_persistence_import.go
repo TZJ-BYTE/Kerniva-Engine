@@ -8,7 +8,6 @@ import (
 
 	"github.com/TZJ-BYTE/Kerniva/internal/golog"
 	"github.com/TZJ-BYTE/Kerniva/internal/gologstate"
-	"github.com/TZJ-BYTE/Kerniva/internal/rustengine"
 )
 
 // importSnapshot keeps the existing history and its sequence numbers. All
@@ -61,7 +60,7 @@ func importSnapshotDatabase(writer *golog.Writer, db *Database) error {
 		}
 	}
 	const batchSize = 4 << 20
-	var operations []rustengine.WriteOp
+	var operations []golog.WriteOp
 	var batchBytes int
 	for i := range db.shards {
 		for key, value := range db.shards[i].data {
@@ -80,7 +79,7 @@ func importSnapshotDatabase(writer *golog.Writer, db *Database) error {
 				operations = operations[:0]
 				batchBytes = 0
 			}
-			operations = append(operations, rustengine.WriteOp{Key: []byte(key), Value: encoded})
+			operations = append(operations, golog.WriteOp{Key: []byte(key), Value: encoded})
 			batchBytes += size
 		}
 	}

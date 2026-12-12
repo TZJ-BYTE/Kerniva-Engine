@@ -3,11 +3,12 @@ package protocol
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"unsafe"
 )
 
@@ -38,6 +39,7 @@ type Response struct {
 // Parser RESP 协议解析器
 type Parser struct {
 	reader *bufio.Reader
+	limits ParseLimits
 }
 
 var requestPool = sync.Pool{
@@ -52,26 +54,10 @@ var responsePool = sync.Pool{
 	},
 }
 
-var parseMaxBulkLen atomic.Int64
-var parseMaxArrayLen atomic.Int64
-
-func SetParseLimits(maxBulkLen, maxArrayLen int) {
-	if maxBulkLen < 0 {
-		maxBulkLen = 0
-	}
-	if maxArrayLen < 0 {
-		maxArrayLen = 0
-	}
-	parseMaxBulkLen.Store(int64(maxBulkLen))
-	parseMaxArrayLen.Store(int64(maxArrayLen))
-}
-
-func getParseMaxBulkLen() int {
-	return int(parseMaxBulkLen.Load())
-}
-
-func getParseMaxArrayLen() int {
-	return int(parseMaxArrayLen.Load())
+// ParseLimits caps request lengths. Nonpositive limits are disabled.
+type ParseLimits struct {
+	MaxBulkLen  int
+	MaxArrayLen int
 }
 
 func acquireResponse() *Response {
@@ -120,53 +106,68 @@ func ReleaseRequest(req *Request) {
 
 // NewParser 创建解析器
 func NewParser(conn io.Reader) *Parser {
-	return &Parser{
-		reader: bufio.NewReader(conn),
-	}
+	return (ParseLimits{}).NewParser(conn)
 }
+
+func (limits ParseLimits) NewParser(conn io.Reader) *Parser {
+	return &Parser{reader: bufio.NewReader(conn), limits: limits}
+}
+
+var (
+	errInvalidInt         = errors.New("invalid int")
+	errInvalidArrayLength = errors.New("invalid array length")
+	errInvalidBulkLength  = errors.New("invalid bulk string length")
+	errEmptyArray         = errors.New("empty array")
+)
 
 func parseIntBytes(b []byte) (int, error) {
 	if len(b) == 0 {
-		return 0, fmt.Errorf("invalid int")
+		return 0, errInvalidInt
 	}
-	sign := 1
-	i := 0
-	if b[0] == '-' {
-		sign = -1
-		i = 1
-		if i >= len(b) {
-			return 0, fmt.Errorf("invalid int")
+	negative := b[0] == '-'
+	limit := uint(math.MaxInt)
+	if negative {
+		b = b[1:]
+		if len(b) == 0 {
+			return 0, errInvalidInt
 		}
+		limit++
 	}
-	n := 0
-	for ; i < len(b); i++ {
-		c := b[i]
-		if c < '0' || c > '9' {
-			return 0, fmt.Errorf("invalid int")
+
+	cutoff, lastDigit := limit/10, limit%10
+	var n uint
+	for _, c := range b {
+		digit := uint(c - '0')
+		if digit > 9 || n > cutoff || (n == cutoff && digit > lastDigit) {
+			return 0, errInvalidInt
 		}
-		n = n*10 + int(c-'0')
+		n = n*10 + digit
 	}
-	return sign * n, nil
+	if negative {
+		// Convert after subtracting, including when the magnitude is MaxInt+1.
+		return int(0 - n), nil
+	}
+	return int(n), nil
+}
+
+func (limits ParseLimits) arrayLength(count int, err error) (int, error) {
+	if err != nil || count < 0 || (limits.MaxArrayLen > 0 && count > limits.MaxArrayLen) {
+		return 0, errInvalidArrayLength
+	}
+	if count == 0 {
+		return 0, errEmptyArray
+	}
+	return count, nil
+}
+
+func (limits ParseLimits) bulkLength(length int, err error) (int, error) {
+	if err != nil || length < -1 || length > math.MaxInt-2 || (limits.MaxBulkLen > 0 && length > limits.MaxBulkLen) {
+		return 0, errInvalidBulkLength
+	}
+	return length, nil
 }
 
 func setCmdUpperFromBytes(req *Request, src []byte) {
-	n := len(src)
-	if cap(req.cmdBuf) < n {
-		req.cmdBuf = make([]byte, n)
-	} else {
-		req.cmdBuf = req.cmdBuf[:n]
-	}
-	for i := 0; i < n; i++ {
-		c := src[i]
-		if c >= 'a' && c <= 'z' {
-			c = c - ('a' - 'A')
-		}
-		req.cmdBuf[i] = c
-	}
-	req.Cmd = unsafe.String(unsafe.SliceData(req.cmdBuf), n)
-}
-
-func setCmdUpperFromString(req *Request, src string) {
 	n := len(src)
 	if cap(req.cmdBuf) < n {
 		req.cmdBuf = make([]byte, n)
@@ -199,20 +200,12 @@ func (p *Parser) ParseRequest() (*Request, error) {
 		return nil, fmt.Errorf("invalid protocol: expected array")
 	}
 
-	// 解析数组长度
-	count, err := parseIntBytes(line[1:])
+	count, err := p.limits.arrayLength(parseIntBytes(line[1:]))
 	if err != nil {
-		return nil, fmt.Errorf("invalid array length")
+		return nil, err
 	}
-	if count < 0 {
-		return nil, fmt.Errorf("invalid array length")
-	}
-	if maxArrayLen := getParseMaxArrayLen(); maxArrayLen > 0 && count > maxArrayLen {
-		return nil, fmt.Errorf("invalid array length")
-	}
-
-	if count == 0 {
-		return nil, fmt.Errorf("empty array")
+	if count-1 > math.MaxInt/int(unsafe.Sizeof([]byte(nil))) {
+		return nil, errInvalidArrayLength
 	}
 
 	// 第一个元素是命令
@@ -223,8 +216,8 @@ func (p *Parser) ParseRequest() (*Request, error) {
 
 	// 解析参数
 	req := acquireRequest()
-	if cap(req.Args) < count-1 {
-		req.Args = make([][]byte, 0, count-1)
+	if capacity := min(count-1, p.reader.Buffered()/4); cap(req.Args) < capacity {
+		req.Args = make([][]byte, 0, capacity)
 	}
 	for i := 1; i < count; i++ {
 		arg, err := p.readBulkString()
@@ -232,10 +225,10 @@ func (p *Parser) ParseRequest() (*Request, error) {
 			ReleaseRequest(req)
 			return nil, err
 		}
-		req.Args = append(req.Args, []byte(arg))
+		req.Args = append(req.Args, arg)
 	}
 
-	setCmdUpperFromString(req, cmd)
+	setCmdUpperFromBytes(req, cmd)
 	return req, nil
 }
 
@@ -257,158 +250,90 @@ func (p *Parser) readLine() ([]byte, error) {
 }
 
 // readBulkString 读取批量字符串
-func (p *Parser) readBulkString() (string, error) {
+func (p *Parser) readBulkString() ([]byte, error) {
 	line, err := p.readLine()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-
 	if len(line) == 0 || line[0] != BulkString {
-		return "", fmt.Errorf("expected bulk string")
+		return nil, fmt.Errorf("expected bulk string")
 	}
-
-	// 解析长度
-	length, err := parseIntBytes(line[1:])
+	length, err := p.limits.bulkLength(parseIntBytes(line[1:]))
 	if err != nil {
-		return "", fmt.Errorf("invalid bulk string length")
+		return nil, err
 	}
-	if length < -1 {
-		return "", fmt.Errorf("invalid bulk string length")
-	}
-	if maxBulkLen := getParseMaxBulkLen(); maxBulkLen > 0 && length > maxBulkLen {
-		return "", fmt.Errorf("invalid bulk string length")
-	}
-
-	// -1 表示空值
 	if length == -1 {
-		return "", nil
+		return []byte{}, nil
 	}
 
-	// 读取数据
-	buf := make([]byte, length+2) // +2 for \r\n
-	_, err = io.ReadFull(p.reader, buf)
+	// A header alone must not reserve an arbitrarily large payload.
+	var buf []byte
+	if length+2 <= p.reader.Size() {
+		buf = make([]byte, length+2)
+		_, err = io.ReadFull(p.reader, buf)
+	} else {
+		buf, err = io.ReadAll(io.LimitReader(p.reader, int64(length)+2))
+		if err == nil && len(buf) < length+2 {
+			err = io.ErrUnexpectedEOF
+			if len(buf) == 0 {
+				err = io.EOF
+			}
+		}
+	}
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-
-	// 移除 \r\n
-	buf = buf[:length]
-
-	return string(buf), nil
+	return buf[:length:length], nil
 }
 
 // ParseOneRequest 从字节切片中解析一个请求
 // 返回：request, consumed bytes, error
 // 如果数据不足以构成一个完整请求，返回 nil, 0, nil
 func ParseOneRequest(data []byte) (*Request, int, error) {
-	if len(data) == 0 {
-		return nil, 0, nil
-	}
+	return (ParseLimits{}).ParseOneRequest(data)
+}
 
-	// 1. 检查类型
-	if data[0] != Array {
-		// 这里可能是内联命令（inline command），暂时只支持 RESP 数组
-		return nil, 0, fmt.Errorf("invalid protocol: expected array")
-	}
-
-	// 2. 找到第一行结束符
-	idx := bytes.IndexByte(data, '\n')
-	if idx == -1 {
-		return nil, 0, nil // 数据不足
-	}
-
-	// 解析数组长度
-	line := data[1:idx]
-	if len(line) > 0 && line[len(line)-1] == '\r' {
-		line = line[:len(line)-1]
-	}
-
-	count, err := strconv.Atoi(string(line))
-	if err != nil {
-		return nil, 0, fmt.Errorf("invalid array length")
-	}
-	if count < 0 {
-		return nil, 0, fmt.Errorf("invalid array length")
-	}
-	if maxArrayLen := getParseMaxArrayLen(); maxArrayLen > 0 && count > maxArrayLen {
-		return nil, 0, fmt.Errorf("invalid array length")
-	}
-
-	if count == 0 {
-		return nil, 0, fmt.Errorf("empty array")
-	}
-
-	// 3. 循环解析每个参数
-	offset := idx + 1
-	args := make([][]byte, 0, count)
-
-	for i := 0; i < count; i++ {
-		// 检查是否有足够的字节读取类型
-		if offset >= len(data) {
-			return nil, 0, nil
+func (limits ParseLimits) ParseOneRequest(data []byte) (*Request, int, error) {
+	req, consumed, err := limits.parseOneRequest(data, true)
+	if req != nil {
+		for i, arg := range req.Args {
+			req.Args[i] = append([]byte(nil), arg...)
 		}
-
-		if data[offset] != BulkString {
-			return nil, 0, fmt.Errorf("expected bulk string")
-		}
-
-		// 找到下一行（长度）
-		nextIdx := bytes.IndexByte(data[offset:], '\n')
-		if nextIdx == -1 {
-			return nil, 0, nil
-		}
-		nextIdx += offset // 转换为绝对索引
-
-		line := data[offset+1 : nextIdx]
-		if len(line) > 0 && line[len(line)-1] == '\r' {
-			line = line[:len(line)-1]
-		}
-
-		length, err := strconv.Atoi(string(line))
-		if err != nil {
-			return nil, 0, fmt.Errorf("invalid bulk string length")
-		}
-		if length < -1 {
-			return nil, 0, fmt.Errorf("invalid bulk string length")
-		}
-		if maxBulkLen := getParseMaxBulkLen(); maxBulkLen > 0 && length > maxBulkLen {
-			return nil, 0, fmt.Errorf("invalid bulk string length")
-		}
-
-		offset = nextIdx + 1
-
-		if length == -1 {
-			args = append(args, nil)
-			continue
-		}
-
-		// 检查数据是否足够
-		// 需要 length + 2 (for \r\n)
-		if offset+length+2 > len(data) {
-			return nil, 0, nil
-		}
-
-		arg := append([]byte(nil), data[offset:offset+length]...)
-		args = append(args, arg)
-
-		offset += length + 2
 	}
-
-	if len(args) == 0 {
-		return nil, 0, fmt.Errorf("empty request")
-	}
-
-	req := acquireRequest()
-	setCmdUpperFromString(req, string(args[0]))
-	if cap(req.Args) < len(args)-1 {
-		req.Args = make([][]byte, 0, len(args)-1)
-	}
-	req.Args = append(req.Args, args[1:]...)
-
-	return req, offset, nil
+	return req, consumed, err
 }
 
 func ParseOneRequestFast(data []byte) (*Request, int, error) {
+	return (ParseLimits{}).ParseOneRequestFast(data)
+}
+
+func (limits ParseLimits) ParseOneRequestFast(data []byte) (*Request, int, error) {
+	return limits.parseOneRequest(data, false)
+}
+
+// requestLength consumes a length header including its already checked marker.
+// Width zero indicates an incomplete header. Both paths apply the same limits.
+func requestLength(data []byte, allowPlus bool) (length, width int, err error) {
+	if len(data) >= 4 && data[1]-'0' <= 9 && data[2] == '\r' && data[3] == '\n' {
+		return int(data[1] - '0'), 4, nil
+	}
+	end := bytes.IndexByte(data, '\n')
+	if end < 0 {
+		return 0, 0, nil
+	}
+	line := data[1:end]
+	if len(line) > 0 && line[len(line)-1] == '\r' {
+		line = line[:len(line)-1]
+	}
+	// Only the ordinary slice parser historically accepts a leading plus.
+	if allowPlus && len(line) > 1 && line[0] == '+' && line[1]-'0' <= 9 {
+		line = line[1:]
+	}
+	length, err = parseIntBytes(line)
+	return length, end + 1, err
+}
+
+func (limits ParseLimits) parseOneRequest(data []byte, allowLegacy bool) (*Request, int, error) {
 	if len(data) == 0 {
 		return nil, 0, nil
 	}
@@ -416,33 +341,18 @@ func ParseOneRequestFast(data []byte) (*Request, int, error) {
 		return nil, 0, fmt.Errorf("invalid protocol: expected array")
 	}
 
-	idx := bytes.IndexByte(data, '\n')
-	if idx == -1 {
+	count, offset, err := requestLength(data, allowLegacy)
+	if offset == 0 {
 		return nil, 0, nil
 	}
-
-	line := data[1:idx]
-	if len(line) > 0 && line[len(line)-1] == '\r' {
-		line = line[:len(line)-1]
+	if count, err = limits.arrayLength(count, err); err != nil {
+		return nil, 0, err
 	}
-	count, err := parseIntBytes(line)
-	if err != nil {
-		return nil, 0, fmt.Errorf("invalid array length")
-	}
-	if count < 0 {
-		return nil, 0, fmt.Errorf("invalid array length")
-	}
-	if maxArrayLen := getParseMaxArrayLen(); maxArrayLen > 0 && count > maxArrayLen {
-		return nil, 0, fmt.Errorf("invalid array length")
-	}
-	if count == 0 {
-		return nil, 0, fmt.Errorf("empty array")
-	}
-
-	offset := idx + 1
 	req := acquireRequest()
-	if cap(req.Args) < count-1 {
-		req.Args = make([][]byte, 0, count-1)
+	// Every argument requires at least four bytes even with a null body and a
+	// bare newline. Avoid reserving space for a declared count before it arrives.
+	if capacity := min(count-1, (len(data)-offset)/4); cap(req.Args) < capacity {
+		req.Args = make([][]byte, 0, capacity)
 	}
 
 	var cmdBytes []byte
@@ -456,55 +366,33 @@ func ParseOneRequestFast(data []byte) (*Request, int, error) {
 			return nil, 0, fmt.Errorf("expected bulk string")
 		}
 
-		nextIdx := bytes.IndexByte(data[offset:], '\n')
-		if nextIdx == -1 {
+		length, width, err := requestLength(data[offset:], allowLegacy)
+		if width == 0 {
 			ReleaseRequest(req)
 			return nil, 0, nil
 		}
-		nextIdx += offset
-
-		line := data[offset+1 : nextIdx]
-		if len(line) > 0 && line[len(line)-1] == '\r' {
-			line = line[:len(line)-1]
-		}
-		length, err := parseIntBytes(line)
-		if err != nil {
+		if length, err = limits.bulkLength(length, err); err != nil {
 			ReleaseRequest(req)
-			return nil, 0, fmt.Errorf("invalid bulk string length")
+			return nil, 0, err
 		}
-		if length < -1 {
-			ReleaseRequest(req)
-			return nil, 0, fmt.Errorf("invalid bulk string length")
-		}
-		if maxBulkLen := getParseMaxBulkLen(); maxBulkLen > 0 && length > maxBulkLen {
-			ReleaseRequest(req)
-			return nil, 0, fmt.Errorf("invalid bulk string length")
-		}
-
-		offset = nextIdx + 1
-		if length == -1 {
-			if i == 0 {
-				cmdBytes = nil
-			} else {
-				req.Args = append(req.Args, nil)
+		offset += width
+		var arg []byte
+		if length >= 0 {
+			if length > len(data)-offset-2 {
+				ReleaseRequest(req)
+				return nil, 0, nil
 			}
-			continue
+			arg = data[offset : offset+length]
+			offset += length + 2
 		}
-
-		if offset+length+2 > len(data) {
-			ReleaseRequest(req)
-			return nil, 0, nil
-		}
-
 		if i == 0 {
-			cmdBytes = data[offset : offset+length]
+			cmdBytes = arg
 		} else {
-			req.Args = append(req.Args, data[offset:offset+length])
+			req.Args = append(req.Args, arg)
 		}
-		offset += length + 2
 	}
 
-	if len(cmdBytes) == 0 {
+	if len(cmdBytes) == 0 && !allowLegacy {
 		ReleaseRequest(req)
 		return nil, 0, fmt.Errorf("empty request")
 	}
@@ -543,11 +431,9 @@ func appendUint(dst *[]byte, v uint64) {
 }
 
 func appendBulkString(dst *[]byte, s string) {
-	*dst = append(*dst, BulkString)
-	appendInt(dst, int64(len(s)))
-	appendCRLF(dst)
-	*dst = append(*dst, s...)
-	appendCRLF(dst)
+	var payload []byte
+	*dst, payload = ReserveBulk(*dst, len(s))
+	copy(payload, s)
 }
 
 func appendResponse(dst *[]byte, resp *Response) {
@@ -581,20 +467,14 @@ func appendResponse(dst *[]byte, resp *Response) {
 		appendCRLF(dst)
 	case BulkString:
 		if resp.Value == nil {
-			*dst = append(*dst, BulkString)
-			*dst = append(*dst, '-', '1')
-			appendCRLF(dst)
+			*dst = AppendNull(*dst)
 			return
 		}
 		switch v := resp.Value.(type) {
 		case string:
 			appendBulkString(dst, v)
 		case []byte:
-			*dst = append(*dst, BulkString)
-			appendInt(dst, int64(len(v)))
-			appendCRLF(dst)
-			*dst = append(*dst, v...)
-			appendCRLF(dst)
+			*dst = AppendBulkBytes(*dst, v)
 		default:
 			appendBulkString(dst, fmt.Sprintf("%v", resp.Value))
 		}

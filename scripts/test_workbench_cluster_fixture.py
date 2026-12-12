@@ -3,7 +3,6 @@
 import argparse
 import binascii
 from contextlib import ExitStack
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -17,6 +16,9 @@ import time
 
 
 def start(args):
+    # Only the Linux cluster process needs file locking. Test discovery also runs on Windows.
+    import fcntl
+
     with ExitStack() as stack:
         lock = stack.enter_context(open(args.lock, "a"))
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

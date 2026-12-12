@@ -20,7 +20,7 @@ func persistentStreamDatabase(t *testing.T) (*Database, *DatabaseConfig) {
 	if err := db.XGroupCreate("stream", "group", "0-0", false); err != nil {
 		t.Fatal(err)
 	}
-	if entries, err := db.XReadGroup("group", "consumer", "stream", ">", 1, 0, false); err != nil || len(entries) != 1 {
+	if entries, err := db.XReadGroup("group", "consumer", "stream", ">", 1, false); err != nil || len(entries) != 1 {
 		t.Fatalf("seed pending entry = %v, %v", entries, err)
 	}
 	if err := db.Close(); err != nil {
@@ -100,7 +100,7 @@ func TestColdStreamCommandsPreserveStateAcrossRestart(t *testing.T) {
 				}
 			},
 			verify: func(t *testing.T, db *Database) {
-				entries, err := db.XReadGroup("group", "consumer", "stream", ">", 0, 0, false)
+				entries, err := db.XReadGroup("group", "consumer", "stream", ">", 0, false)
 				if err != nil || len(entries) != 0 {
 					t.Fatalf("read after set-id = %v, %v", entries, err)
 				}
@@ -109,7 +109,7 @@ func TestColdStreamCommandsPreserveStateAcrossRestart(t *testing.T) {
 		{
 			name: "read-group",
 			run: func(t *testing.T, db *Database) {
-				entries, err := db.XReadGroup("group", "consumer", "stream", ">", 0, 0, false)
+				entries, err := db.XReadGroup("group", "consumer", "stream", ">", 0, false)
 				if err != nil || len(entries) != 1 || entries[0].ID != "1001-0" {
 					t.Fatalf("read-group = %v, %v", entries, err)
 				}

@@ -25,12 +25,13 @@ func dispatchCommand(dst []byte, ctx *ConnectionContext, manager *database.DBMan
 	// samples counters under the database's own locks. They can share the
 	// execution gate with a durable write without stalling unrelated GETs.
 	observer := cmd == "INFO" || (cmd == "SELECT" && len(args) == 1) || (cmd == "PING" && len(args) <= 1)
+	db := ctx.DB
 	if hotKey || (observer && (ctx.Tx == nil || !ctx.Tx.InMulti)) {
-		database.LockSharedExecution()
-		defer database.UnlockSharedExecution()
+		database.LockSharedExecution(db)
+		defer database.UnlockSharedExecution(db)
 	} else {
-		database.LockExecution()
-		defer database.UnlockExecution()
+		database.LockExecution(db)
+		defer database.UnlockExecution(db)
 	}
 	if row := ctx.traceRequest; row != nil {
 		row.ExecutionLock = row.Stamp()
@@ -134,10 +135,10 @@ func dispatchCommandLocked(dst []byte, ctx *ConnectionContext, manager *database
 		return appendPubSubInspectResponse(dst, ctx, args), false
 	}
 
-	return executeAndAppend(dst, ctx, manager, registry, cmd, args, true)
+	return executeAndAppend(dst, ctx, manager, registry, cmd, args)
 }
 
-func executeAndAppend(dst []byte, ctx *ConnectionContext, manager *database.DBManager, registry *command.CommandRegistry, cmd string, args [][]byte, allowFastPath bool) ([]byte, bool) {
+func executeAndAppend(dst []byte, ctx *ConnectionContext, manager *database.DBManager, registry *command.CommandRegistry, cmd string, args [][]byte) ([]byte, bool) {
 	switch cmd {
 	case "SELECT":
 		resp := makeSelectResponse(manager, ctx, args)
@@ -160,13 +161,11 @@ func executeAndAppend(dst []byte, ctx *ConnectionContext, manager *database.DBMa
 		return dst, true
 	}
 
-	if allowFastPath {
-		if ctx.traceRequest != nil && cmd == "SET" && len(args) == 2 {
-			return appendPlainSet(dst, ctx.DB, args, ctx.traceRequest), false
-		}
-		if out, ok := fastPathExecute(dst, ctx.DB, cmd, args); ok {
-			return out, false
-		}
+	if ctx.traceRequest != nil && cmd == "SET" && len(args) == 2 {
+		return appendPlainSet(dst, ctx.DB, args, ctx.traceRequest), false
+	}
+	if out, ok := fastPathExecute(dst, ctx.DB, cmd, args); ok {
+		return out, false
 	}
 
 	resp := registry.ExecuteContext(ctx.requestContext(), ctx.DB, cmd, args)

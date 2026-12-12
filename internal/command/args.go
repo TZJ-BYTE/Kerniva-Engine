@@ -17,3 +17,11 @@ func argStringCopy(args [][]byte, i int) string {
 func equalsIgnoreCase(a []byte, b []byte) bool {
 	return bytes.EqualFold(a, b)
 }
+
+func byteArgsToStrings(args [][]byte) []string {
+	out := make([]string, len(args))
+	for i := range args {
+		out[i] = argString(args, i)
+	}
+	return out
+}

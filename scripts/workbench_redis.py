@@ -246,6 +246,7 @@ class _Client:
         self.deadline = time.monotonic() + timeout
         self.connections = {}
         self.resources = ExitStack()
+        self.slot_ranges = []
         self.slots = {}
         self.nodes = {}
         self.scope = hashlib.sha256(repr((self.seed, self.mode, self.db, self.username, use_tls)).encode()).hexdigest()
@@ -281,7 +282,7 @@ class _Client:
         slots = _array(self.at(self.seed, "CLUSTER", "SLOTS"))
         if not slots:
             raise RedisWorkbenchError("Redis Cluster returned no primary nodes")
-        new_slots = {}
+        ranges = []
         nodes = {}
         for row in slots:
             row = _array(row)
@@ -307,15 +308,19 @@ class _Client:
             node_id = primary[2] if len(primary) > 2 else None
             node_id = _text(node_id) if isinstance(node_id, bytes) else None
             nodes[node_id or _address_label(address)] = address
-            for slot in range(start, end + 1):
-                new_slots[slot] = address
-        self.nodes, self.slots = dict(sorted(nodes.items())), new_slots
+            ranges.append((start, end, address))
+        self.nodes, self.slot_ranges = dict(sorted(nodes.items())), ranges
+        self.slots.clear()
 
     def keyed(self, command, key, *args, preview=None):
         if self.mode == "standalone":
             return self.at(self.seed, command, key, *args, preview=preview)
         slot = _cluster_slot(key)
-        address = self.slots.get(slot, self.seed)
+        address = self.slots.get(slot)
+        if address is None:
+            # The last advertised range wins if ranges overlap.
+            address = next((node for start, end, node in reversed(self.slot_ranges) if start <= slot <= end), self.seed)
+            self.slots[slot] = address
         asking = False
         for _ in range(6):
             try:
@@ -422,6 +427,12 @@ def _info_fields(client, address):
         if sep:
             fields[name] = value
     return fields
+
+
+def read_node_info(host, port, *, timeout):
+    """Read the INFO fields of one endpoint without cluster discovery."""
+    with _Client({"host": host, "port": port, "timeout": timeout}) as client:
+        return _info_fields(client, client.seed)
 
 
 def _server_name(info):

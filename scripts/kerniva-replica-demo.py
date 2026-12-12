@@ -314,10 +314,11 @@ class Demo:
 
 
 STATIC = {
-    "/": ("index.html", "text/html; charset=utf-8"),
-    "/index.html": ("index.html", "text/html; charset=utf-8"),
-    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
-    "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+    "/": ("replica-demo-ui/index.html", "text/html; charset=utf-8"),
+    "/index.html": ("replica-demo-ui/index.html", "text/html; charset=utf-8"),
+    "/app.js": ("replica-demo-ui/app.js", "text/javascript; charset=utf-8"),
+    "/experiments.js": ("workbench-ui/experiments.js", "text/javascript; charset=utf-8"),
+    "/styles.css": ("replica-demo-ui/styles.css", "text/css; charset=utf-8"),
 }
 REPLICA_ACTIONS = {f"/api/replicas/{name}/{action}": (name, action == "pause")
                    for name in ("a", "b") for action in ("pause", "resume")}
@@ -359,7 +360,10 @@ class PanelHandler(BaseHTTPRequestHandler):
         if asset is not None:
             name, content_type = asset
             try:
-                data = (HERE / "replica-demo-ui" / name).read_bytes()
+                data = (HERE / name).read_bytes()
+                if name == "replica-demo-ui/index.html":
+                    archive = (HERE / "workbench-ui/replication-experiments.json").read_bytes()
+                    data = data.replace(b"<!-- replication-experiments.json -->", archive.replace(b"<", b"\\u003c"), 1)
             except FileNotFoundError:
                 self.reply_json(404, {"error": "Dashboard asset is missing"})
                 return

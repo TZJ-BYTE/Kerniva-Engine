@@ -13,11 +13,15 @@ import (
 type InfoCommand struct{}
 
 func (c *InfoCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
-	stats := db.GetStats()
-	mgr := getDBManager()
-	var mgrStats map[string]interface{}
-	if mgr != nil {
+	var stats, mgrStats map[string]interface{}
+	var dbs []map[string]interface{}
+	if mgr := db.Manager(); mgr != nil {
 		mgrStats = mgr.GetStats()
+		dbs = mgrStats["databases"].([]map[string]interface{})
+		// The manager collects databases in ID order.
+		stats = dbs[db.ID()]
+	} else {
+		stats = db.GetStats()
 	}
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
@@ -60,15 +64,13 @@ func (c *InfoCommand) Execute(db *database.Database, args [][]byte) *protocol.Re
 		if v, ok := mgrStats["data_dir"]; ok {
 			writeKV(&b, "data_dir", fmt.Sprintf("%v", v))
 		}
-		if dbs, ok := mgrStats["databases"].([]map[string]interface{}); ok {
-			writeSection(&b, "databases")
-			for _, s := range dbs {
-				id, _ := s["db_id"]
-				prefix := fmt.Sprintf("db_%v_", id)
-				writeKV(&b, prefix+"mode", fmt.Sprintf("%v", s["mode"]))
-				writeKV(&b, prefix+"memory_keys", fmt.Sprintf("%v", s["memory_keys"]))
-				writeKV(&b, prefix+"used_memory_bytes", fmt.Sprintf("%v", s["used_memory_bytes"]))
-			}
+		writeSection(&b, "databases")
+		for _, s := range dbs {
+			id, _ := s["db_id"]
+			prefix := fmt.Sprintf("db_%v_", id)
+			writeKV(&b, prefix+"mode", fmt.Sprintf("%v", s["mode"]))
+			writeKV(&b, prefix+"memory_keys", fmt.Sprintf("%v", s["memory_keys"]))
+			writeKV(&b, prefix+"used_memory_bytes", fmt.Sprintf("%v", s["used_memory_bytes"]))
 		}
 	}
 

@@ -16,8 +16,10 @@ import (
 
 // DBManager 数据库管理器
 type DBManager struct {
-	databases []*Database
-	config    *config.Config
+	gate        executionGate
+	scriptCache ScriptCache
+	databases   []*Database
+	config      *config.Config
 
 	persistenceEnabled bool
 	dataDir            string
@@ -48,6 +50,7 @@ func NewDBManagerChecked(cfg *config.Config) (*DBManager, error) {
 		databases:          make([]*Database, 0, cfg.DBCount),
 		persistenceEnabled: goLogEnabled || snapshotEnabled,
 	}
+	manager.gate.order = nextExecutionGateID.Add(1)
 	if goLogEnabled || snapshotEnabled {
 		mode, err := openGoPersistenceMode(cfg.DataDir, goLogEnabled, snapshotEnabled, cfg.DBCount)
 		if err != nil {
@@ -106,6 +109,10 @@ func NewDBManagerChecked(cfg *config.Config) (*DBManager, error) {
 			return nil, errors.Join(fmt.Errorf("initialize database %d: %w", i, err), manager.closeDatabases())
 		}
 		manager.databases = append(manager.databases, db)
+	}
+
+	for _, db := range manager.databases {
+		db.manager = manager
 	}
 
 	if snapshotEnabled && !goLogEnabled {
@@ -201,6 +208,14 @@ func (m *DBManager) GetDBByIndex(index int) (*Database, error) {
 		return nil, fmt.Errorf("DB index out of range")
 	}
 	return m.databases[index], nil
+}
+
+// Manager returns the database's owning manager, if any.
+func (db *Database) Manager() *DBManager {
+	if db == nil {
+		return nil
+	}
+	return db.manager
 }
 
 // FlushAll 清空所有数据库

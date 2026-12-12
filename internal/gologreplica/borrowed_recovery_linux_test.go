@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/gob"
 	"fmt"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -59,15 +60,39 @@ func TestFullRecoveryDecoderOwnsAllV3Values(t *testing.T) {
 	}
 }
 
-func TestFullRecoveryRetainsKeysAndHistoricalValuesAfterNativeRelease(t *testing.T) {
+// Full recovery may borrow native buffers only until each row callback returns.
+// Retained keys and values must survive reuse, release, and offline reopening (4655c70).
+func TestPropertyFullRecoveryRetainsKeysAndHistoricalValuesAfterNativeRelease(t *testing.T) {
 	requireNativeTools(t)
+	for _, scenario := range []struct {
+		seed       int64
+		rows, size int
+	}{
+		{0, 48, 2048},
+		{17, 5, 32},
+		{53, 19, 4096},
+	} {
+		t.Run(fmt.Sprintf("rows=%d/size=%d/seed=%d", scenario.rows, scenario.size, scenario.seed), func(t *testing.T) {
+			checkFullRecoveryRetainsRows(t, scenario.seed, scenario.rows, scenario.size)
+		})
+	}
+}
+
+func checkFullRecoveryRetainsRows(t *testing.T, seed int64, rows, nominalValueSize int) {
+	t.Helper()
+	random := rand.New(rand.NewSource(seed))
 	primary := t.TempDir()
 	writer := openWriter(t, filepath.Join(primary, dbName(0)))
 	values := make(map[string]string)
-	for i := range 48 {
-		key := fmt.Sprintf("a-key-%02d-shared-prefix", i)
-		value := fmt.Sprintf("%02d%s", i, strings.Repeat("\x00\xff", 1024))
-		entry := &datastruct.DataValue{Value: &datastruct.BytesString{Data: []byte(value)}}
+	for _, index := range random.Perm(rows) {
+		key := fmt.Sprintf("a-key-shared-prefix-%02d", index)
+		// Adjacent rows reuse likely allocator size classes, but retain
+		// distinct contents with both a zero byte and non-UTF-8 bytes.
+		payload := make([]byte, nominalValueSize+index%3)
+		_, _ = random.Read(payload)
+		payload[0], payload[1], payload[2] = byte(index), 0, 255
+		value := string(payload)
+		entry := &datastruct.DataValue{Value: &datastruct.BytesString{Data: payload}}
 		raw, err := entry.Serialize()
 		check(t, err)
 		check(t, writer.Put([]byte(key), raw))

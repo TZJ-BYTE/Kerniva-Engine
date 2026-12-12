@@ -10,7 +10,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/TZJ-BYTE/Kerniva/internal/rustengine"
 	"github.com/TZJ-BYTE/Kerniva/internal/writetrace"
 )
 
@@ -105,7 +104,7 @@ func testSegment(t *testing.T, sequence uint64, values ...string) []byte {
 	t.Helper()
 	data := []byte(logMagic)
 	for index, value := range values {
-		frame, err := encodeFrame(nil, sequence+uint64(index), []rustengine.WriteOp{{Key: []byte("k"), Value: []byte(value)}}, false)
+		frame, err := encodeFrame(nil, sequence+uint64(index), []WriteOp{{Key: []byte("k"), Value: []byte(value)}}, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -189,7 +188,7 @@ func TestWriteTraceRecordsActualGroupedSyncAndFailure(t *testing.T) {
 		row := trace.Begin(45678, ordinal, "SET", trace.Stamp())
 		result := make(chan error, 1)
 		go func() {
-			result <- w.WriteBatchTraced([]rustengine.WriteOp{{Key: []byte("key"), Value: []byte("value")}}, row)
+			result <- w.WriteBatchTraced([]WriteOp{{Key: []byte("key"), Value: []byte("value")}}, row)
 		}()
 		return row, result
 	}
@@ -320,7 +319,7 @@ func TestCommitQueueReady32(t *testing.T) {
 				p.row = trace.Begin(45678, uint64(i+1), "SET", trace.Stamp())
 				p.result = make(chan error, 1)
 				go func() {
-					p.result <- w.WriteBatchTraced([]rustengine.WriteOp{{Key: p.key, Value: p.value}}, p.row)
+					p.result <- w.WriteBatchTraced([]WriteOp{{Key: p.key, Value: p.value}}, p.row)
 				}()
 				if i == 0 {
 					awaitSync(t, firstEntered)
@@ -371,7 +370,7 @@ func TestCommitQueueReady32(t *testing.T) {
 					continue
 				}
 				seq++
-				frame, err := encodeFrame(nil, seq, []rustengine.WriteOp{{Key: p.key, Value: p.value}}, false)
+				frame, err := encodeFrame(nil, seq, []WriteOp{{Key: p.key, Value: p.value}}, false)
 				if err != nil {
 					t.Fatal(err)
 				}

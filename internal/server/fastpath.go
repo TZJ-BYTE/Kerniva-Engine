@@ -12,14 +12,18 @@ func fastPathExecute(dst []byte, db *database.Database, cmd string, args [][]byt
 		if len(args) != 1 {
 			return protocol.AppendErrorString(dst, "ERR wrong number of arguments for 'get' command"), true
 		}
-		b, ok, err := db.GetStringBytesCopy(args[0])
+		ok, err := db.CopyStringTo(args[0], func(n int) []byte {
+			var payload []byte
+			dst, payload = protocol.ReserveBulk(dst, n)
+			return payload
+		})
 		if err != nil {
 			return protocol.AppendErrorString(dst, err.Error()), true
 		}
 		if !ok {
 			return protocol.AppendNull(dst), true
 		}
-		return protocol.AppendBulkBytes(dst, b), true
+		return dst, true
 
 	case "SET":
 		if len(args) != 2 {

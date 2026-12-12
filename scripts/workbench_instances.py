@@ -202,8 +202,7 @@ def healthy(record, pid, configurable):
     try:
         if not owns_listener(record["port"], pid):
             return False
-        with workbench_redis._Client({"host": "127.0.0.1", "port": record["port"], "timeout": 1}) as client:
-            info = workbench_redis._info_fields(client, ("127.0.0.1", record["port"]))
+        info = workbench_redis.read_node_info("127.0.0.1", record["port"], timeout=1)
         if info.get("storage_backend") != "go-log" or not owns_listener(record["port"], pid):
             return False
         if not configurable:

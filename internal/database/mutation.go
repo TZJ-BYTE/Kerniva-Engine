@@ -4,24 +4,21 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
-	"github.com/TZJ-BYTE/Kerniva/internal/rustengine"
+	"github.com/TZJ-BYTE/Kerniva/internal/golog"
 	"github.com/TZJ-BYTE/Kerniva/internal/writetrace"
 )
 
 var errDatabaseClosed = errors.New("database is closed")
 
-func (db *Database) beginKeyOperation(key string, write bool) bool {
+// A nil stripe means the caller holds operationMu exclusively.
+func (db *Database) beginKeyRead(key string) *sync.RWMutex {
 	db.operationMu.RLock()
-	if write {
-		db.operationMu.RUnlock()
-		db.operationMu.Lock()
-		return false
-	}
-	db.lockHotKey(key, strings.Contains(db.evictionPolicy, "lru"))
+	lock := db.lockHotKey(key, strings.Contains(db.evictionPolicy, "lru"))
 	if db.hasPersistence() {
 		sh := db.getShard(key)
 		sh.lock.RLock()
@@ -32,34 +29,27 @@ func (db *Database) beginKeyOperation(key string, write bool) bool {
 		canReadShared := value == nil || value.ExpireTime == 0
 		sh.lock.RUnlock()
 		if !canReadShared {
-			lock := &db.hotLocks[getShardIndex(key)]
-			if strings.Contains(db.evictionPolicy, "lru") {
-				lock.Unlock()
-			} else {
-				lock.RUnlock()
-			}
-			db.operationMu.RUnlock()
+			db.endKeyOperation(lock, false)
 			db.operationMu.Lock()
-			return false
+			return nil
 		}
 	}
-	return true
+	return lock
 }
 
-func (db *Database) beginSetOperation(key string) bool {
+func (db *Database) beginSetOperation(key string) *sync.RWMutex {
 	db.operationMu.RLock()
 	if db.evictionPolicy != "noeviction" {
 		db.operationMu.RUnlock()
 		db.operationMu.Lock()
-		return false
+		return nil
 	}
-	db.lockHotKey(key, true)
-	return true
+	return db.lockHotKey(key, true)
 }
 
 // The caller retains operationMu.RLock while waiting. The committing writer
 // needs only this stripe lock to publish, so lifecycle writers can drain safely.
-func (db *Database) lockHotKey(key string, exclusive bool) {
+func (db *Database) lockHotKey(key string, exclusive bool) *sync.RWMutex {
 	index := getShardIndex(key)
 	lock := &db.hotLocks[index]
 	for {
@@ -70,7 +60,7 @@ func (db *Database) lockHotKey(key string, exclusive bool) {
 		}
 		done := db.pendingStringWrites[index][key]
 		if done == nil {
-			return
+			return lock
 		}
 		if exclusive {
 			lock.Unlock()
@@ -95,7 +85,7 @@ func (db *Database) setMemoryString(key, value []byte) error {
 	} else {
 		delta -= old.ApproximateSize()
 	}
-	for {
+	for delta != 0 {
 		used := atomic.LoadInt64(&db.usedMemory)
 		if delta > 0 && delta > db.maxMemory-used {
 			return fmt.Errorf("OOM command not allowed when used memory exceeds 'maxmemory'")
@@ -104,32 +94,16 @@ func (db *Database) setMemoryString(key, value []byte) error {
 			break
 		}
 	}
-	if sh.data == nil {
-		sh.data = make(map[string]*datastruct.DataValue)
-	}
-	if old == nil {
-		k = strings.Clone(k)
-		old = &datastruct.DataValue{}
-		sh.data[k] = old
-	}
-	if bytes, ok := old.Value.(*datastruct.BytesString); ok && cap(bytes.Data) >= len(value) {
-		bytes.Data = bytes.Data[:len(value)]
-		copy(bytes.Data, value)
-	} else {
-		old.Value = &datastruct.BytesString{Data: append([]byte(nil), value...)}
-	}
-	old.ExpireTime = 0
-	old.LastAccessedAt = time.Now().UnixMilli()
+	sh.putString(k, old, value, 0, time.Now().UnixMilli())
 	db.BumpKeyVersions(k)
 	return nil
 }
 
-func (db *Database) endKeyOperation(key string, write, parallel bool) {
-	if !parallel {
+func (db *Database) endKeyOperation(lock *sync.RWMutex, write bool) {
+	if lock == nil {
 		db.operationMu.Unlock()
 		return
 	}
-	lock := &db.hotLocks[getShardIndex(key)]
 	if write || strings.Contains(db.evictionPolicy, "lru") {
 		lock.Unlock()
 	} else {
@@ -148,19 +122,76 @@ type memoryBefore struct {
 // into one engine batch, and resident state is restored if the batch fails.
 type mutationState struct {
 	before     map[string]memoryBefore
-	writes     map[string]rustengine.WriteOp
+	writes     map[string]golog.WriteOp
 	versions   map[string]struct{}
 	usedMemory int64
 	err        error
 	trace      *writetrace.Request
 }
 
+// lockOpen leaves the exclusive operation lock held only on success.
+// Even read commands may expire keys. Key-local reads use beginKeyRead instead.
+func (db *Database) lockOpen() error {
+	db.operationMu.Lock()
+	if db.closed {
+		db.operationMu.Unlock()
+		return errDatabaseClosed
+	}
+	return nil
+}
+
+// Keep this lock through commit or rollback. Callers must immediately defer
+// unlockMutation(&err) with the named return error, so commit failures propagate.
+func (db *Database) lockMutation() error {
+	if err := db.lockOpen(); err != nil {
+		return err
+	}
+	db.beginMutation()
+	return nil
+}
+
+func (db *Database) unlockMutation(err *error) {
+	defer db.operationMu.Unlock()
+	*err = db.finishMutation(*err)
+}
+
+// tryUpdateResident is called under the exclusive operation lock. It cannot
+// roll back. The callback must decline before changing data if the update
+// can fail or exceed the available memory. Expiry and WAL use normal commits.
+func (db *Database) tryUpdateResident(key string, apply func(*datastruct.DataValue, int64) (int64, bool)) bool {
+	used := atomic.LoadInt64(&db.usedMemory)
+	if db.hasPersistence() || used < 0 || used > db.maxMemory {
+		return false
+	}
+	sh := db.getShard(key)
+	sh.lock.Lock()
+	dv := sh.data[key]
+	if dv == nil || dv.ExpireTime != 0 {
+		sh.lock.Unlock()
+		return false
+	}
+	delta, ok := apply(dv, db.maxMemory-used)
+	if ok {
+		dv.UpdateLastAccessed()
+		if delta != 0 {
+			db.updateMemoryUsage(delta)
+		}
+	}
+	sh.lock.Unlock()
+	if ok {
+		db.BumpKeyVersions(key)
+	}
+	return ok
+}
+
 func (db *Database) beginMutation() {
 	db.mutation = &mutationState{
 		before:     make(map[string]memoryBefore),
-		writes:     make(map[string]rustengine.WriteOp),
 		versions:   make(map[string]struct{}),
 		usedMemory: atomic.LoadInt64(&db.usedMemory),
+	}
+	if db.hasPersistence() {
+		db.mutation.writes = make(map[string]golog.WriteOp)
 	}
 }
 
@@ -198,7 +229,7 @@ func (db *Database) finishMutation(operationErr error) error {
 		operationErr = fmt.Errorf("OOM command not allowed when used memory exceeds 'maxmemory'")
 	}
 	if operationErr == nil && len(tx.writes) > 0 {
-		operations := make([]rustengine.WriteOp, 0, len(tx.writes))
+		operations := make([]golog.WriteOp, 0, len(tx.writes))
 		for _, operation := range tx.writes {
 			operations = append(operations, operation)
 		}
@@ -226,24 +257,19 @@ func (db *Database) finishMutation(operationErr error) error {
 		return operationErr
 	}
 	if len(tx.versions) > 0 {
-		keys := make([]string, 0, len(tx.versions))
 		for key := range tx.versions {
-			keys = append(keys, key)
+			db.bumpKeyVersion(key)
 		}
-		db.BumpKeyVersions(keys...)
+		db.notifyChange()
 	}
 	return nil
 }
 
-func (db *Database) writeBatchTraced(operations []rustengine.WriteOp, row *writetrace.Request) error {
+func (db *Database) writeBatchTraced(operations []golog.WriteOp, row *writetrace.Request) error {
 	if row != nil && db.goLog != nil {
 		return db.goLog.WriteBatchTraced(operations, row)
 	}
 	return db.writeBatch(operations)
-}
-
-func (db *Database) endReadOperation() {
-	db.operationMu.Unlock()
 }
 
 func (db *Database) cloneValue(value *datastruct.DataValue) *datastruct.DataValue {

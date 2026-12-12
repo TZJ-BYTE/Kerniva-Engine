@@ -27,17 +27,17 @@ func TestPingCanRunAlongsideOrdinaryWrite(t *testing.T) {
 		{"subscribed echo", subscribed, []string{"probe"}, "*2\r\n$4\r\npong\r\n$5\r\nprobe\r\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			database.LockSharedExecution()
+			database.LockSharedExecution(db)
 			finished := make(chan string, 1)
 			go func() { finished <- dispatchTestCommand(tc.ctx, manager, "PING", tc.args...) }()
 			select {
 			case reply := <-finished:
-				database.UnlockSharedExecution()
+				database.UnlockSharedExecution(db)
 				if reply != tc.want {
 					t.Fatalf("PING = %q, want %q", reply, tc.want)
 				}
 			case <-time.After(time.Second):
-				database.UnlockSharedExecution()
+				database.UnlockSharedExecution(db)
 				<-finished
 				t.Fatal("PING waited for an unrelated ordinary write")
 			}

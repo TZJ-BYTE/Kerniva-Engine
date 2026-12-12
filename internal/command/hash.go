@@ -240,47 +240,15 @@ func (c *HScanCommand) Execute(db *database.Database, args [][]byte) *protocol.R
 	if len(args) < 2 {
 		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'hscan' command"))
 	}
-
-	cursor, err := protocol.ParseInt(args[1])
-	if err != nil || cursor < 0 {
-		return protocol.MakeError(errors.New("ERR invalid cursor"))
-	}
-
-	pattern := "*"
-	count := 10
-	for i := 2; i < len(args); i++ {
-		switch {
-		case equalsIgnoreCase(args[i], []byte("MATCH")):
-			if i+1 >= len(args) {
-				return protocol.MakeError(errors.New("ERR syntax error"))
-			}
-			pattern = argString(args, i+1)
-			i++
-		case equalsIgnoreCase(args[i], []byte("COUNT")):
-			if i+1 >= len(args) {
-				return protocol.MakeError(errors.New("ERR syntax error"))
-			}
-			n, err := protocol.ParseInt(args[i+1])
-			if err != nil || n < 0 {
-				return protocol.MakeError(errors.New("ERR value is not an integer or out of range"))
-			}
-			if n > 0 {
-				count = n
-			}
-			i++
-		default:
-			return protocol.MakeError(errors.New("ERR syntax error"))
-		}
-	}
-
-	nextCursor, items, err := db.HScan(argString(args, 0), cursor, pattern, count)
+	cursor, pattern, count, err := parseScanArgs(args[1:])
 	if err != nil {
 		return protocol.MakeError(err)
 	}
-	return protocol.MakeArrayResponses([]*protocol.Response{
-		protocol.MakeBulkString(strconv.FormatInt(int64(nextCursor), 10)),
-		protocol.MakeArray(items),
-	})
+	nextCursor, values, err := db.HScan(argString(args, 0), cursor, pattern, count)
+	if err != nil {
+		return protocol.MakeError(err)
+	}
+	return scanResponse(nextCursor, values)
 }
 
 // HRandFieldCommand HRANDFIELD 命令

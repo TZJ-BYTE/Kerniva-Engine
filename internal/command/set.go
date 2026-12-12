@@ -2,7 +2,6 @@ package command
 
 import (
 	"errors"
-	"strconv"
 
 	"github.com/TZJ-BYTE/Kerniva/internal/database"
 	"github.com/TZJ-BYTE/Kerniva/internal/protocol"
@@ -138,39 +137,10 @@ func (c *SScanCommand) Execute(db *database.Database, args [][]byte) *protocol.R
 	if len(args) < 2 {
 		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'sscan' command"))
 	}
-
-	cursor, err := protocol.ParseInt(args[1])
-	if err != nil || cursor < 0 {
-		return protocol.MakeError(errors.New("ERR invalid cursor"))
+	cursor, pattern, count, err := parseScanArgs(args[1:])
+	if err != nil {
+		return protocol.MakeError(err)
 	}
-
-	pattern := "*"
-	count := 10
-	for i := 2; i < len(args); i++ {
-		switch {
-		case equalsIgnoreCase(args[i], []byte("MATCH")):
-			if i+1 >= len(args) {
-				return protocol.MakeError(errors.New("ERR syntax error"))
-			}
-			pattern = argString(args, i+1)
-			i++
-		case equalsIgnoreCase(args[i], []byte("COUNT")):
-			if i+1 >= len(args) {
-				return protocol.MakeError(errors.New("ERR syntax error"))
-			}
-			n, err := protocol.ParseInt(args[i+1])
-			if err != nil || n < 0 {
-				return protocol.MakeError(errors.New("ERR value is not an integer or out of range"))
-			}
-			if n > 0 {
-				count = n
-			}
-			i++
-		default:
-			return protocol.MakeError(errors.New("ERR syntax error"))
-		}
-	}
-
 	nextCursor, values, err := db.SScan(argString(args, 0), cursor, pattern, count)
 	if err != nil {
 		if err.Error() == "syntax error in pattern" {
@@ -178,44 +148,19 @@ func (c *SScanCommand) Execute(db *database.Database, args [][]byte) *protocol.R
 		}
 		return protocol.MakeError(err)
 	}
-	return protocol.MakeArrayResponses([]*protocol.Response{
-		protocol.MakeBulkString(strconv.FormatInt(int64(nextCursor), 10)),
-		protocol.MakeArray(values),
-	})
+	return scanResponse(nextCursor, values)
 }
 
 type SInterCommand struct{}
 
 func (c *SInterCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
-	if len(args) < 1 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'sinter' command"))
-	}
-	keys := make([]string, len(args))
-	for i := range args {
-		keys[i] = argString(args, i)
-	}
-	values, err := db.SInter(keys)
-	if err != nil {
-		return protocol.MakeError(err)
-	}
-	return protocol.MakeArray(values)
+	return executeSetOperation(args, "sinter", db.SInter)
 }
 
 type SInterStoreCommand struct{}
 
 func (c *SInterStoreCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
-	if len(args) < 2 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'sinterstore' command"))
-	}
-	keys := make([]string, len(args)-1)
-	for i := 1; i < len(args); i++ {
-		keys[i-1] = argString(args, i)
-	}
-	n, err := db.SInterStore(argString(args, 0), keys)
-	if err != nil {
-		return protocol.MakeError(err)
-	}
-	return protocol.MakeInteger(n)
+	return executeSetStore(args, "sinterstore", db.SInterStore)
 }
 
 type SInterCardCommand struct{}
@@ -229,28 +174,25 @@ func (c *SInterCardCommand) Execute(db *database.Database, args [][]byte) *proto
 	if err != nil || numKeys < 1 {
 		return protocol.MakeError(errors.New("ERR numkeys should be greater than 0"))
 	}
-	if len(args) < numKeys+1 {
+	if numKeys > len(args)-1 {
 		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'sintercard' command"))
 	}
 
-	keys := make([]string, numKeys)
-	for i := 0; i < numKeys; i++ {
-		keys[i] = argString(args, i+1)
-	}
-
-	limit := int64(0)
-	if len(args) > numKeys+1 {
-		if len(args) != numKeys+3 || !equalsIgnoreCase(args[numKeys+1], []byte("LIMIT")) {
+	keysEnd := numKeys + 1
+	options := args[keysEnd:]
+	var limit int64
+	if len(options) != 0 {
+		if len(options) != 2 || !equalsIgnoreCase(options[0], []byte("LIMIT")) {
 			return protocol.MakeError(errors.New("ERR syntax error"))
 		}
-		parsedLimit, err := protocol.ParseInt(args[numKeys+2])
+		parsedLimit, err := protocol.ParseInt(options[1])
 		if err != nil || parsedLimit < 0 {
 			return protocol.MakeError(errors.New("ERR limit is out of range"))
 		}
 		limit = int64(parsedLimit)
 	}
 
-	n, err := db.SInterCard(keys, limit)
+	n, err := db.SInterCard(byteArgsToStrings(args[1:keysEnd]), limit)
 	if err != nil {
 		return protocol.MakeError(err)
 	}
@@ -260,65 +202,43 @@ func (c *SInterCardCommand) Execute(db *database.Database, args [][]byte) *proto
 type SUnionCommand struct{}
 
 func (c *SUnionCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
-	if len(args) < 1 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'sunion' command"))
-	}
-	keys := make([]string, len(args))
-	for i := range args {
-		keys[i] = argString(args, i)
-	}
-	values, err := db.SUnion(keys)
-	if err != nil {
-		return protocol.MakeError(err)
-	}
-	return protocol.MakeArray(values)
+	return executeSetOperation(args, "sunion", db.SUnion)
 }
 
 type SUnionStoreCommand struct{}
 
 func (c *SUnionStoreCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
-	if len(args) < 2 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'sunionstore' command"))
-	}
-	keys := make([]string, len(args)-1)
-	for i := 1; i < len(args); i++ {
-		keys[i-1] = argString(args, i)
-	}
-	n, err := db.SUnionStore(argString(args, 0), keys)
-	if err != nil {
-		return protocol.MakeError(err)
-	}
-	return protocol.MakeInteger(n)
+	return executeSetStore(args, "sunionstore", db.SUnionStore)
 }
 
 type SDiffCommand struct{}
 
 func (c *SDiffCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
+	return executeSetOperation(args, "sdiff", db.SDiff)
+}
+
+type SDiffStoreCommand struct{}
+
+func (c *SDiffStoreCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
+	return executeSetStore(args, "sdiffstore", db.SDiffStore)
+}
+
+func executeSetOperation(args [][]byte, name string, operation func([]string) ([]string, error)) *protocol.Response {
 	if len(args) < 1 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'sdiff' command"))
+		return protocol.MakeError(errors.New("ERR wrong number of arguments for '" + name + "' command"))
 	}
-	keys := make([]string, len(args))
-	for i := range args {
-		keys[i] = argString(args, i)
-	}
-	values, err := db.SDiff(keys)
+	values, err := operation(byteArgsToStrings(args))
 	if err != nil {
 		return protocol.MakeError(err)
 	}
 	return protocol.MakeArray(values)
 }
 
-type SDiffStoreCommand struct{}
-
-func (c *SDiffStoreCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
+func executeSetStore(args [][]byte, name string, store func(string, []string) (int64, error)) *protocol.Response {
 	if len(args) < 2 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'sdiffstore' command"))
+		return protocol.MakeError(errors.New("ERR wrong number of arguments for '" + name + "' command"))
 	}
-	keys := make([]string, len(args)-1)
-	for i := 1; i < len(args); i++ {
-		keys[i-1] = argString(args, i)
-	}
-	n, err := db.SDiffStore(argString(args, 0), keys)
+	n, err := store(argString(args, 0), byteArgsToStrings(args[1:]))
 	if err != nil {
 		return protocol.MakeError(err)
 	}

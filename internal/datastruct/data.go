@@ -2,11 +2,15 @@ package datastruct
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/gob"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -34,6 +38,9 @@ func (dv *DataValue) UpdateLastAccessed() {
 	dv.LastAccessedAt = time.Now().UnixMilli()
 }
 
+// HashFieldOverhead is the estimated map entry overhead for a hash field.
+const HashFieldOverhead = 32
+
 // ApproximateSize 返回估算的内存大小（字节）
 func (dv *DataValue) ApproximateSize() int64 {
 	size := int64(24) // struct base overhead (approx)
@@ -50,7 +57,7 @@ func (dv *DataValue) ApproximateSize() int64 {
 		size += int64(len(v.Data) * 8) // slice overhead
 	case *Hash:
 		for k, val := range v.Data {
-			size += int64(len(k)) + int64(len(val)) + 32 // map entry overhead
+			size += int64(len(k)) + int64(len(val)) + HashFieldOverhead
 		}
 	case *Set:
 		for k := range v.Data {
@@ -63,14 +70,8 @@ func (dv *DataValue) ApproximateSize() int64 {
 		size += int64(len(v.Scores) * 24) // slice overhead
 	case *Stream:
 		for i := range v.Entries {
-			entry := v.Entries[i]
-			size += int64(len(entry.ID)) + 32
-			for j := range entry.Fields {
-				size += int64(len(entry.Fields[j])) + 16
-			}
-			size += int64(len(entry.Fields) * 8)
+			size += v.Entries[i].ApproximateSize()
 		}
-		size += int64(len(v.Entries) * 48)
 		for gi := range v.Groups {
 			g := v.Groups[gi]
 			size += int64(len(g.Name)) + int64(len(g.LastDeliveredID)) + 64
@@ -181,17 +182,13 @@ func DeserializeDataValue(data []byte) (*DataValue, error) {
 func (dv *DataValue) serializeV3() ([]byte, bool) {
 	out := make([]byte, 0, 128)
 	out = append(out, 0x03)
-	var tmp [8]byte
-	binary.LittleEndian.PutUint64(tmp[:], uint64(dv.ExpireTime))
-	out = append(out, tmp[:]...)
-	binary.LittleEndian.PutUint64(tmp[:], uint64(dv.LastAccessedAt))
-	out = append(out, tmp[:]...)
+	out = appendU64(out, uint64(dv.ExpireTime))
+	out = appendU64(out, uint64(dv.LastAccessedAt))
 
 	switch v := dv.Value.(type) {
 	case *String:
 		out = append(out, 1)
-		out = appendU32(out, uint32(len(v.Data)))
-		out = append(out, v.Data...)
+		out = appendString(out, v.Data)
 		return out, true
 	case *BytesString:
 		out = append(out, 2)
@@ -200,12 +197,7 @@ func (dv *DataValue) serializeV3() ([]byte, bool) {
 		return out, true
 	case *List:
 		out = append(out, 3)
-		out = appendU32(out, uint32(len(v.Data)))
-		for i := range v.Data {
-			s := v.Data[i]
-			out = appendU32(out, uint32(len(s)))
-			out = append(out, s...)
-		}
+		out = appendStrings(out, v.Data)
 		return out, true
 	case *Hash:
 		out = append(out, 4)
@@ -221,10 +213,8 @@ func (dv *DataValue) serializeV3() ([]byte, bool) {
 		out = appendU32(out, uint32(len(keys)))
 		for _, k := range keys {
 			val := v.Data[k]
-			out = appendU32(out, uint32(len(k)))
-			out = append(out, k...)
-			out = appendU32(out, uint32(len(val)))
-			out = append(out, val...)
+			out = appendString(out, k)
+			out = appendString(out, val)
 		}
 		return out, true
 	case *Set:
@@ -240,8 +230,7 @@ func (dv *DataValue) serializeV3() ([]byte, bool) {
 		sort.Strings(members)
 		out = appendU32(out, uint32(len(members)))
 		for _, m := range members {
-			out = appendU32(out, uint32(len(m)))
-			out = append(out, m...)
+			out = appendString(out, m)
 		}
 		return out, true
 	case *ZSet:
@@ -258,11 +247,8 @@ func (dv *DataValue) serializeV3() ([]byte, bool) {
 		out = appendU32(out, uint32(len(members)))
 		for _, m := range members {
 			score := v.Data[m]
-			out = appendU32(out, uint32(len(m)))
-			out = append(out, m...)
-			var fb [8]byte
-			binary.LittleEndian.PutUint64(fb[:], math.Float64bits(score))
-			out = append(out, fb[:]...)
+			out = appendString(out, m)
+			out = appendU64(out, math.Float64bits(score))
 		}
 		return out, true
 	case *Stream:
@@ -272,43 +258,27 @@ func (dv *DataValue) serializeV3() ([]byte, bool) {
 		out = appendU32(out, uint32(len(v.Entries)))
 		for i := range v.Entries {
 			entry := v.Entries[i]
-			out = appendU32(out, uint32(len(entry.ID)))
-			out = append(out, entry.ID...)
-			out = appendU32(out, uint32(len(entry.Fields)))
-			for j := range entry.Fields {
-				field := entry.Fields[j]
-				out = appendU32(out, uint32(len(field)))
-				out = append(out, field...)
-			}
+			out = appendString(out, entry.ID)
+			out = appendStrings(out, entry.Fields)
 		}
 		out = appendU32(out, uint32(len(v.Groups)))
 		for gi := range v.Groups {
 			g := v.Groups[gi]
-			out = appendU32(out, uint32(len(g.Name)))
-			out = append(out, g.Name...)
-			out = appendU32(out, uint32(len(g.LastDeliveredID)))
-			out = append(out, g.LastDeliveredID...)
+			out = appendString(out, g.Name)
+			out = appendString(out, g.LastDeliveredID)
 			out = appendU32(out, uint32(len(g.Pel)))
 			for pi := range g.Pel {
 				pe := g.Pel[pi]
-				out = appendU32(out, uint32(len(pe.ID)))
-				out = append(out, pe.ID...)
-				out = appendU32(out, uint32(len(pe.ConsumerName)))
-				out = append(out, pe.ConsumerName...)
-				var tmp [8]byte
-				binary.LittleEndian.PutUint64(tmp[:], uint64(pe.DeliveredAt))
-				out = append(out, tmp[:]...)
-				binary.LittleEndian.PutUint64(tmp[:], uint64(pe.DeliveryCount))
-				out = append(out, tmp[:]...)
+				out = appendString(out, pe.ID)
+				out = appendString(out, pe.ConsumerName)
+				out = appendU64(out, uint64(pe.DeliveredAt))
+				out = appendU64(out, uint64(pe.DeliveryCount))
 			}
 			out = appendU32(out, uint32(len(g.Consumers)))
 			for ci := range g.Consumers {
 				c := g.Consumers[ci]
-				out = appendU32(out, uint32(len(c.Name)))
-				out = append(out, c.Name...)
-				var tmp [8]byte
-				binary.LittleEndian.PutUint64(tmp[:], uint64(c.SeenTime))
-				out = append(out, tmp[:]...)
+				out = appendString(out, c.Name)
+				out = appendU64(out, uint64(c.SeenTime))
 			}
 		}
 		return out, true
@@ -327,6 +297,18 @@ func appendU64(dst []byte, v uint64) []byte {
 	var b [8]byte
 	binary.LittleEndian.PutUint64(b[:], v)
 	return append(dst, b[:]...)
+}
+
+func appendString(dst []byte, value string) []byte {
+	return append(appendU32(dst, uint32(len(value))), value...)
+}
+
+func appendStrings(dst []byte, values []string) []byte {
+	dst = appendU32(dst, uint32(len(values)))
+	for _, value := range values {
+		dst = appendString(dst, value)
+	}
+	return dst
 }
 
 func deserializeDataValueV3(buf *bytes.Buffer) (*DataValue, error) {
@@ -351,17 +333,30 @@ func deserializeDataValueV3(buf *bytes.Buffer) (*DataValue, error) {
 		}
 		return int(count), true
 	}
-	readString := func() (string, bool) {
-		encoded, ok := read(4)
+	readBytes := func() ([]byte, bool) {
+		length, ok := readCount(1)
 		if !ok {
-			return "", false
+			return nil, false
 		}
-		length := binary.LittleEndian.Uint32(encoded)
-		if uint64(length) > uint64(len(data)-pos) {
-			return "", false
-		}
-		value, ok := read(int(length))
+		return read(length)
+	}
+	readString := func() (string, bool) {
+		value, ok := readBytes()
 		return string(value), ok
+	}
+	readStrings := func() ([]string, bool) {
+		count, ok := readCount(4)
+		if !ok {
+			return nil, false
+		}
+		values := make([]string, count)
+		for i := range values {
+			values[i], ok = readString()
+			if !ok {
+				return nil, false
+			}
+		}
+		return values, true
 	}
 
 	b, ok := read(8)
@@ -380,213 +375,112 @@ func deserializeDataValueV3(buf *bytes.Buffer) (*DataValue, error) {
 	}
 	typ := tb[0]
 
-	dv := NewDataValue()
-	dv.ExpireTime = expire
-	dv.LastAccessedAt = last
+	var value any
 
 	switch typ {
 	case 1:
-		lb, ok := read(4)
+		s, ok := readString()
 		if !ok {
-			FreeDataValue(dv)
 			return nil, fmt.Errorf("corrupt data")
 		}
-		n := int(binary.LittleEndian.Uint32(lb))
-		sb, ok := read(n)
-		if !ok {
-			FreeDataValue(dv)
-			return nil, fmt.Errorf("corrupt data")
-		}
-		dv.Value = &String{Data: string(sb)}
+		value = &String{Data: s}
 	case 2:
-		lb, ok := read(4)
+		b, ok := readBytes()
 		if !ok {
-			FreeDataValue(dv)
 			return nil, fmt.Errorf("corrupt data")
 		}
-		n := int(binary.LittleEndian.Uint32(lb))
-		vb, ok := read(n)
-		if !ok {
-			FreeDataValue(dv)
-			return nil, fmt.Errorf("corrupt data")
-		}
-		out := make([]byte, n)
-		copy(out, vb)
-		dv.Value = &BytesString{Data: out}
+		out := make([]byte, len(b))
+		copy(out, b)
+		value = &BytesString{Data: out}
 	case 3:
-		cnt, ok := readCount(4)
+		values, ok := readStrings()
 		if !ok {
-			FreeDataValue(dv)
 			return nil, fmt.Errorf("corrupt data")
 		}
-		arr := make([]string, 0, cnt)
-		for i := 0; i < cnt; i++ {
-			lb, ok := read(4)
-			if !ok {
-				FreeDataValue(dv)
-				return nil, fmt.Errorf("corrupt data")
-			}
-			n := int(binary.LittleEndian.Uint32(lb))
-			sb, ok := read(n)
-			if !ok {
-				FreeDataValue(dv)
-				return nil, fmt.Errorf("corrupt data")
-			}
-			arr = append(arr, string(sb))
-		}
-		dv.Value = &List{Data: arr}
+		value = &List{Data: values}
 	case 4:
 		cnt, ok := readCount(8)
 		if !ok {
-			FreeDataValue(dv)
 			return nil, fmt.Errorf("corrupt data")
 		}
 		m := make(map[string]string, cnt)
 		for i := 0; i < cnt; i++ {
-			kl, ok := read(4)
+			kb, ok := readString()
 			if !ok {
-				FreeDataValue(dv)
 				return nil, fmt.Errorf("corrupt data")
 			}
-			kn := int(binary.LittleEndian.Uint32(kl))
-			kb, ok := read(kn)
+			vb, ok := readString()
 			if !ok {
-				FreeDataValue(dv)
 				return nil, fmt.Errorf("corrupt data")
 			}
-			vl, ok := read(4)
-			if !ok {
-				FreeDataValue(dv)
-				return nil, fmt.Errorf("corrupt data")
-			}
-			vn := int(binary.LittleEndian.Uint32(vl))
-			vb, ok := read(vn)
-			if !ok {
-				FreeDataValue(dv)
-				return nil, fmt.Errorf("corrupt data")
-			}
-			m[string(kb)] = string(vb)
+			m[kb] = vb
 		}
-		dv.Value = &Hash{Data: m}
+		value = &Hash{Data: m}
 	case 5:
 		cnt, ok := readCount(4)
 		if !ok {
-			FreeDataValue(dv)
 			return nil, fmt.Errorf("corrupt data")
 		}
 		m := make(map[string]struct{}, cnt)
 		for i := 0; i < cnt; i++ {
-			kl, ok := read(4)
+			kb, ok := readString()
 			if !ok {
-				FreeDataValue(dv)
 				return nil, fmt.Errorf("corrupt data")
 			}
-			kn := int(binary.LittleEndian.Uint32(kl))
-			kb, ok := read(kn)
-			if !ok {
-				FreeDataValue(dv)
-				return nil, fmt.Errorf("corrupt data")
-			}
-			m[string(kb)] = struct{}{}
+			m[kb] = struct{}{}
 		}
-		dv.Value = &Set{Data: m}
+		value = &Set{Data: m}
 	case 6:
 		cnt, ok := readCount(12)
 		if !ok {
-			FreeDataValue(dv)
 			return nil, fmt.Errorf("corrupt data")
 		}
 		m := make(map[string]float64, cnt)
-		scores := make([]ZSetMember, 0, cnt)
 		for i := 0; i < cnt; i++ {
-			kl, ok := read(4)
+			kb, ok := readString()
 			if !ok {
-				FreeDataValue(dv)
-				return nil, fmt.Errorf("corrupt data")
-			}
-			kn := int(binary.LittleEndian.Uint32(kl))
-			kb, ok := read(kn)
-			if !ok {
-				FreeDataValue(dv)
 				return nil, fmt.Errorf("corrupt data")
 			}
 			sb, ok := read(8)
 			if !ok {
-				FreeDataValue(dv)
 				return nil, fmt.Errorf("corrupt data")
 			}
 			score := math.Float64frombits(binary.LittleEndian.Uint64(sb))
-			member := string(kb)
-			m[member] = score
-			scores = append(scores, ZSetMember{Member: member, Score: score})
+			m[kb] = score
 		}
-		sort.Slice(scores, func(i, j int) bool {
-			if scores[i].Score == scores[j].Score {
-				return scores[i].Member < scores[j].Member
-			}
-			return scores[i].Score < scores[j].Score
-		})
-		dv.Value = &ZSet{Data: m, Scores: scores}
+		value = &ZSet{Data: m, Scores: SortedZSetMembers(m)}
 	case 7:
 		mb, ok := read(8)
 		if !ok {
-			FreeDataValue(dv)
 			return nil, fmt.Errorf("corrupt data")
 		}
 		sb, ok := read(8)
 		if !ok {
-			FreeDataValue(dv)
 			return nil, fmt.Errorf("corrupt data")
 		}
 		cnt, ok := readCount(8)
 		if !ok {
-			FreeDataValue(dv)
 			return nil, fmt.Errorf("corrupt data")
 		}
 		lastMS := binary.LittleEndian.Uint64(mb)
 		lastSeq := binary.LittleEndian.Uint64(sb)
 		entries := make([]StreamEntry, 0, cnt)
 		for i := 0; i < cnt; i++ {
-			il, ok := read(4)
+			ib, ok := readString()
 			if !ok {
-				FreeDataValue(dv)
 				return nil, fmt.Errorf("corrupt data")
 			}
-			in := int(binary.LittleEndian.Uint32(il))
-			ib, ok := read(in)
+			fields, ok := readStrings()
 			if !ok {
-				FreeDataValue(dv)
 				return nil, fmt.Errorf("corrupt data")
 			}
-			fc, ok := readCount(4)
-			if !ok {
-				FreeDataValue(dv)
-				return nil, fmt.Errorf("corrupt data")
-			}
-			fields := make([]string, 0, fc)
-			for j := 0; j < fc; j++ {
-				lb, ok := read(4)
-				if !ok {
-					FreeDataValue(dv)
-					return nil, fmt.Errorf("corrupt data")
-				}
-				n := int(binary.LittleEndian.Uint32(lb))
-				fb, ok := read(n)
-				if !ok {
-					FreeDataValue(dv)
-					return nil, fmt.Errorf("corrupt data")
-				}
-				fields = append(fields, string(fb))
-			}
-			entries = append(entries, StreamEntry{ID: string(ib), Fields: fields})
+			entries = append(entries, StreamEntry{ID: ib, Fields: fields})
 		}
-		dv.Value = &Stream{Entries: entries, LastMS: lastMS, LastSeq: lastSeq}
 		groups := make([]ConsumerGroup, 0)
 		// Older V3 stream values ended immediately after the entries.
 		if pos < len(data) {
 			gc, ok := readCount(16)
 			if !ok {
-				FreeDataValue(dv)
 				return nil, fmt.Errorf("corrupt stream groups")
 			}
 			groups = make([]ConsumerGroup, 0, gc)
@@ -594,17 +488,14 @@ func deserializeDataValueV3(buf *bytes.Buffer) (*DataValue, error) {
 				var cg ConsumerGroup
 				cg.Name, ok = readString()
 				if !ok {
-					FreeDataValue(dv)
 					return nil, fmt.Errorf("corrupt stream group name")
 				}
 				cg.LastDeliveredID, ok = readString()
 				if !ok {
-					FreeDataValue(dv)
 					return nil, fmt.Errorf("corrupt stream group ID")
 				}
 				pc, ok := readCount(24)
 				if !ok {
-					FreeDataValue(dv)
 					return nil, fmt.Errorf("corrupt stream pending entries")
 				}
 				cg.Pel = make([]PendingEntry, 0, pc)
@@ -612,23 +503,19 @@ func deserializeDataValueV3(buf *bytes.Buffer) (*DataValue, error) {
 					var pe PendingEntry
 					pe.ID, ok = readString()
 					if !ok {
-						FreeDataValue(dv)
 						return nil, fmt.Errorf("corrupt stream pending ID")
 					}
 					pe.ConsumerName, ok = readString()
 					if !ok {
-						FreeDataValue(dv)
 						return nil, fmt.Errorf("corrupt stream pending consumer")
 					}
 					delivered, ok := read(8)
 					if !ok {
-						FreeDataValue(dv)
 						return nil, fmt.Errorf("corrupt stream delivery time")
 					}
 					pe.DeliveredAt = int64(binary.LittleEndian.Uint64(delivered))
 					count, ok := read(8)
 					if !ok {
-						FreeDataValue(dv)
 						return nil, fmt.Errorf("corrupt stream delivery count")
 					}
 					pe.DeliveryCount = int64(binary.LittleEndian.Uint64(count))
@@ -636,7 +523,6 @@ func deserializeDataValueV3(buf *bytes.Buffer) (*DataValue, error) {
 				}
 				cc, ok := readCount(12)
 				if !ok {
-					FreeDataValue(dv)
 					return nil, fmt.Errorf("corrupt stream consumers")
 				}
 				cg.Consumers = make([]Consumer, 0, cc)
@@ -644,12 +530,10 @@ func deserializeDataValueV3(buf *bytes.Buffer) (*DataValue, error) {
 					var c Consumer
 					c.Name, ok = readString()
 					if !ok {
-						FreeDataValue(dv)
 						return nil, fmt.Errorf("corrupt stream consumer name")
 					}
 					seen, ok := read(8)
 					if !ok {
-						FreeDataValue(dv)
 						return nil, fmt.Errorf("corrupt stream consumer time")
 					}
 					c.SeenTime = int64(binary.LittleEndian.Uint64(seen))
@@ -658,12 +542,15 @@ func deserializeDataValueV3(buf *bytes.Buffer) (*DataValue, error) {
 				groups = append(groups, cg)
 			}
 		}
-		dv.Value.(*Stream).Groups = groups
+		value = &Stream{Entries: entries, LastMS: lastMS, LastSeq: lastSeq, Groups: groups}
 	default:
-		FreeDataValue(dv)
 		return nil, fmt.Errorf("unknown value type")
 	}
 
+	dv := NewDataValue()
+	dv.ExpireTime = expire
+	dv.LastAccessedAt = last
+	dv.Value = value
 	buf.Next(pos)
 	return dv, nil
 }
@@ -712,68 +599,37 @@ func (l *List) PopRight() (string, bool) {
 	return value, true
 }
 
-// Range 获取指定范围的元素
-func (l *List) Range(start, stop int) []string {
-	length := len(l.Data)
-	if length == 0 {
-		return []string{}
+// NormalizeRange resolves inclusive, possibly negative offsets against length.
+// An empty window is invalid even when a negative stop precedes the first item.
+func NormalizeRange[N int | int64](length, start, stop N) (N, N, bool) {
+	if length <= 0 {
+		return 0, 0, false
 	}
-
-	// 处理负数索引
 	if start < 0 {
-		start = length + start
+		start += length
 	}
 	if stop < 0 {
-		stop = length + stop
+		stop += length
 	}
-
-	// 边界检查
-	if start < 0 {
-		start = 0
-	}
-	if stop >= length {
-		stop = length - 1
-	}
-
+	start = max(start, 0)
+	stop = min(stop, length-1)
 	if start > stop {
+		return 0, 0, false
+	}
+	return start, stop, true
+}
+
+func (l *List) Range(start, stop int) []string {
+	lo, hi, ok := NormalizeRange(len(l.Data), start, stop)
+	if !ok {
 		return []string{}
 	}
-
-	return l.Data[start : stop+1]
+	return l.Data[lo : hi+1]
 }
 
 // Hash 哈希类型
 type Hash struct {
 	Data map[string]string
-}
-
-// Set 设置字段值
-func (h *Hash) Set(field, value string) {
-	if h.Data == nil {
-		h.Data = make(map[string]string)
-	}
-	h.Data[field] = value
-}
-
-// Get 获取字段值
-func (h *Hash) Get(field string) (string, bool) {
-	if h.Data == nil {
-		return "", false
-	}
-	value, exists := h.Data[field]
-	return value, exists
-}
-
-// Delete 删除字段
-func (h *Hash) Delete(field string) bool {
-	if h.Data == nil {
-		return false
-	}
-	_, exists := h.Data[field]
-	if exists {
-		delete(h.Data, field)
-	}
-	return exists
 }
 
 // Size 返回哈希大小
@@ -859,17 +715,25 @@ func (zs *ZSet) Add(member string, score float64) bool {
 	if exists && previous == score {
 		return false
 	}
+	index := zs.scoreIndex(member, score)
 	if exists {
-		index := zs.scoreIndex(member, previous)
-		copy(zs.Scores[index:], zs.Scores[index+1:])
-		zs.Scores[len(zs.Scores)-1] = ZSetMember{}
-		zs.Scores = zs.Scores[:len(zs.Scores)-1]
+		old := zs.scoreIndex(member, previous)
+		// Search before moving anything. When moving right the old item
+		// itself preceded the insertion point. Move only the crossed ranks.
+		member = zs.Scores[old].Member
+		if index > old {
+			index--
+			copy(zs.Scores[old:index], zs.Scores[old+1:index+1])
+		} else {
+			copy(zs.Scores[index+1:old+1], zs.Scores[index:old])
+		}
+		zs.Scores[index].Score = score
+		zs.Scores[index].Member = member
+	} else {
+		member = strings.Clone(member)
+		zs.Scores = slices.Insert(zs.Scores, index, ZSetMember{Member: member, Score: score})
 	}
 	zs.Data[member] = score
-	index := zs.scoreIndex(member, score)
-	zs.Scores = append(zs.Scores, ZSetMember{})
-	copy(zs.Scores[index+1:], zs.Scores[index:])
-	zs.Scores[index] = ZSetMember{Member: member, Score: score}
 	return !exists
 }
 
@@ -886,18 +750,43 @@ func (zs *ZSet) Remove(member string) bool {
 		zs.updateScores()
 	}
 	index := zs.scoreIndex(member, score)
-	delete(zs.Data, member)
-	copy(zs.Scores[index:], zs.Scores[index+1:])
-	zs.Scores[len(zs.Scores)-1] = ZSetMember{}
-	zs.Scores = zs.Scores[:len(zs.Scores)-1]
+	zs.RemoveRange(index, index+1)
 	return true
+}
+
+// RemoveRange 删除半开区间 [lo, hi)，在移动索引之前读完所有待删成员。
+func (zs *ZSet) RemoveRange(lo, hi int) int64 {
+	for _, entry := range zs.Scores[lo:hi] {
+		delete(zs.Data, entry.Member)
+	}
+	zs.Scores = slices.Delete(zs.Scores, lo, hi)
+	return int64(hi - lo)
 }
 
 func (zs *ZSet) scoreIndex(member string, score float64) int {
 	return sort.Search(len(zs.Scores), func(i int) bool {
 		entry := zs.Scores[i]
-		return entry.Score > score || (entry.Score == score && entry.Member >= member)
+		order := cmp.Compare(entry.Score, score)
+		return order > 0 || (order == 0 && entry.Member >= member)
 	})
+}
+
+func (zs *ZSet) Rank(member string) (int, bool) {
+	score, ok := zs.Data[member]
+	if !ok {
+		return 0, false
+	}
+	return zs.scoreIndex(member, score), true
+}
+
+// ScoreRange 把闭区间 [min, max] 转为索引半开区间，同分成员一起选取。
+func (zs *ZSet) ScoreRange(min, max float64) (lo, hi int) {
+	if !(min <= max) {
+		return 0, 0
+	}
+	lo = sort.Search(len(zs.Scores), func(i int) bool { return zs.Scores[i].Score >= min })
+	hi = sort.Search(len(zs.Scores), func(i int) bool { return zs.Scores[i].Score > max })
+	return lo, hi
 }
 
 // AddMany rebuilds the score index once for an entire command.
@@ -916,7 +805,7 @@ func (zs *ZSet) AddMany(entries []ZSetMember) int64 {
 		if _, exists := zs.Data[entry.Member]; !exists {
 			added++
 		}
-		zs.Data[entry.Member] = entry.Score
+		zs.Data[strings.Clone(entry.Member)] = entry.Score
 	}
 	zs.updateScores()
 	return added
@@ -933,31 +822,21 @@ func (zs *ZSet) Score(member string) (float64, bool) {
 
 // updateScores 更新排序列表
 func (zs *ZSet) updateScores() {
-	zs.Scores = make([]ZSetMember, 0, len(zs.Data))
-	for member, score := range zs.Data {
-		zs.Scores = append(zs.Scores, ZSetMember{
-			Member: member,
-			Score:  score,
-		})
-	}
-
-	// 按分数排序
-	sort.Slice(zs.Scores, func(i, j int) bool {
-		if zs.Scores[i].Score == zs.Scores[j].Score {
-			return zs.Scores[i].Member < zs.Scores[j].Member
-		}
-		return zs.Scores[i].Score < zs.Scores[j].Score
-	})
+	zs.Scores = SortedZSetMembers(zs.Data)
 }
 
-// RangeByScore 根据分数范围获取成员
-func (zs *ZSet) RangeByScore(min, max float64) []ZSetMember {
-	result := make([]ZSetMember, 0)
-	for _, item := range zs.Scores {
-		if item.Score >= min && item.Score <= max {
-			result = append(result, item)
-		}
+// SortedZSetMembers 为批量写入、恢复和集合运算使用同一排序规则。
+func SortedZSetMembers(values map[string]float64) []ZSetMember {
+	result := make([]ZSetMember, 0, len(values))
+	for member, score := range values {
+		result = append(result, ZSetMember{Member: member, Score: score})
 	}
+	slices.SortFunc(result, func(a, b ZSetMember) int {
+		if order := cmp.Compare(a.Score, b.Score); order != 0 {
+			return order
+		}
+		return cmp.Compare(a.Member, b.Member)
+	})
 	return result
 }
 
@@ -967,12 +846,62 @@ type StreamEntry struct {
 	Fields []string
 }
 
+// ApproximateSize includes the overhead charged for a resident entry.
+func (e StreamEntry) ApproximateSize() int64 {
+	size := int64(len(e.ID)) + 32 + 48
+	for _, field := range e.Fields {
+		size += int64(len(field)) + 16 + 8
+	}
+	return size
+}
+
 // Stream Stream 类型
 type Stream struct {
 	Entries []StreamEntry
 	LastMS  uint64
 	LastSeq uint64
 	Groups  []ConsumerGroup
+	ordered bool
+}
+
+type StreamID struct {
+	MS, Seq uint64
+}
+
+func (id StreamID) Compare(other StreamID) int {
+	if id.MS != other.MS {
+		return cmp.Compare(id.MS, other.MS)
+	}
+	return cmp.Compare(id.Seq, other.Seq)
+}
+
+func ParseStreamID(raw string) (StreamID, bool) {
+	ms, seq, ok := strings.Cut(raw, "-")
+	if !ok {
+		return StreamID{}, false
+	}
+	m, errM := strconv.ParseUint(ms, 10, 64)
+	q, errQ := strconv.ParseUint(seq, 10, 64)
+	return StreamID{MS: m, Seq: q}, errM == nil && errQ == nil
+}
+
+// OrderedIDs verifies imported streams once under the exclusive operation lock.
+// Deletions keep a subsequence, and XADD only appends IDs above LastMS-LastSeq.
+// An inconsistent last ID would invalidate that guarantee on the next append.
+func (s *Stream) OrderedIDs() bool {
+	if s.ordered {
+		return true
+	}
+	var previous StreamID
+	for i, entry := range s.Entries {
+		id, ok := ParseStreamID(entry.ID)
+		if !ok || (i > 0 && id.Compare(previous) <= 0) {
+			return false
+		}
+		previous = id
+	}
+	s.ordered = previous.Compare(StreamID{MS: s.LastMS, Seq: s.LastSeq}) <= 0
+	return s.ordered
 }
 
 // ConsumerGroup 消费者组

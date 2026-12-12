@@ -10,7 +10,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/TZJ-BYTE/Kerniva/internal/database"
@@ -22,7 +21,6 @@ const (
 	maxScriptBytes         = 1 << 20
 	maxScriptArgumentBytes = 8 << 20
 	maxScriptResultBytes   = 8 << 20
-	maxScriptCacheBytes    = 16 << 20
 	scriptTimeout          = 250 * time.Millisecond
 	maxScriptAllocations   = 64 << 20
 	maxScriptInstructions  = 2000000
@@ -67,14 +65,6 @@ func (ctx *scriptBudgetContext) Err() error {
 	return nil
 }
 
-var globalScriptCache = struct {
-	mu      sync.RWMutex
-	scripts map[string]string
-	bytes   int
-}{
-	scripts: make(map[string]string),
-}
-
 type ScriptCommand struct{}
 type EvalCommand struct{}
 type EvalShaCommand struct{}
@@ -99,7 +89,7 @@ func (c *ScriptCommand) Execute(db *database.Database, args [][]byte) *protocol.
 		}
 		items := make([]*protocol.Response, 0, len(args)-1)
 		for _, rawSHA := range args[1:] {
-			if scriptExists(strings.ToLower(protocol.BytesToString(rawSHA))) {
+			if _, exists := db.ScriptCache().Lookup(strings.ToLower(protocol.BytesToString(rawSHA))); exists {
 				items = append(items, protocol.MakeInteger(1))
 			} else {
 				items = append(items, protocol.MakeInteger(0))
@@ -110,7 +100,7 @@ func (c *ScriptCommand) Execute(db *database.Database, args [][]byte) *protocol.
 		if len(args) != 1 {
 			return protocol.MakeError(errors.New("ERR wrong number of arguments for 'script|flush' command"))
 		}
-		flushScripts()
+		db.ScriptCache().Clear()
 		return protocol.MakeSimpleString("OK")
 	case "HELP":
 		if len(args) != 1 {
@@ -124,7 +114,7 @@ func (c *ScriptCommand) Execute(db *database.Database, args [][]byte) *protocol.
 		if len(args[1]) > maxScriptBytes {
 			return protocol.MakeError(errors.New("ERR script exceeds size limit"))
 		}
-		return protocol.MakeBulkString(rememberScript(argStringCopy(args, 1)))
+		return protocol.MakeBulkString(rememberScript(db, argStringCopy(args, 1)))
 	default:
 		return protocol.MakeError(fmt.Errorf("ERR unknown subcommand '%s'. Try SCRIPT HELP.", strings.ToLower(argString(args, 0))))
 	}
@@ -139,7 +129,7 @@ func (c *EvalCommand) ExecuteContext(ctx context.Context, db *database.Database,
 	if errResp != nil {
 		return errResp
 	}
-	rememberScript(source)
+	rememberScript(db, source)
 	return runLuaScriptContext(ctx, db, source, keys, argv)
 }
 
@@ -153,7 +143,7 @@ func (c *EvalShaCommand) ExecuteContext(ctx context.Context, db *database.Databa
 		return errResp
 	}
 
-	source, ok := lookupScript(strings.ToLower(sha))
+	source, ok := db.ScriptCache().Lookup(strings.ToLower(sha))
 	if !ok {
 		return protocol.MakeError(errors.New("NOSCRIPT No matching script. Please use EVAL."))
 	}
@@ -197,10 +187,6 @@ func cloneScriptArgs(args [][]byte) [][]byte {
 		out = append(out, append([]byte(nil), arg...))
 	}
 	return out
-}
-
-func runLuaScript(db *database.Database, source string, keys [][]byte, argv [][]byte) *protocol.Response {
-	return runLuaScriptContext(context.Background(), db, source, keys, argv)
 }
 
 func runLuaScriptContext(parent context.Context, db *database.Database, source string, keys [][]byte, argv [][]byte) *protocol.Response {
@@ -581,39 +567,8 @@ func scriptSHA1(source string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func rememberScript(source string) string {
+func rememberScript(db *database.Database, source string) string {
 	sha := scriptSHA1(source)
-	globalScriptCache.mu.Lock()
-	defer globalScriptCache.mu.Unlock()
-	if _, exists := globalScriptCache.scripts[sha]; exists {
-		return sha
-	}
-	if globalScriptCache.bytes+len(source) > maxScriptCacheBytes {
-		clear(globalScriptCache.scripts)
-		globalScriptCache.bytes = 0
-	}
-	globalScriptCache.scripts[sha] = source
-	globalScriptCache.bytes += len(source)
+	db.ScriptCache().Store(sha, source)
 	return sha
-}
-
-func lookupScript(sha string) (string, bool) {
-	globalScriptCache.mu.RLock()
-	source, ok := globalScriptCache.scripts[sha]
-	globalScriptCache.mu.RUnlock()
-	return source, ok
-}
-
-func scriptExists(sha string) bool {
-	globalScriptCache.mu.RLock()
-	_, ok := globalScriptCache.scripts[sha]
-	globalScriptCache.mu.RUnlock()
-	return ok
-}
-
-func flushScripts() {
-	globalScriptCache.mu.Lock()
-	clear(globalScriptCache.scripts)
-	globalScriptCache.bytes = 0
-	globalScriptCache.mu.Unlock()
 }

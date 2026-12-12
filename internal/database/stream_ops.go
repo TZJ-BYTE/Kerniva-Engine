@@ -2,6 +2,7 @@ package database
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -10,45 +11,19 @@ import (
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
 )
 
-type streamID struct {
-	ms  uint64
-	seq uint64
-}
+type streamID = datastruct.StreamID
 
-func compareStreamID(a, b streamID) int {
-	if a.ms < b.ms {
-		return -1
-	}
-	if a.ms > b.ms {
-		return 1
-	}
-	if a.seq < b.seq {
-		return -1
-	}
-	if a.seq > b.seq {
-		return 1
-	}
-	return 0
-}
+var maxStreamID = streamID{MS: math.MaxUint64, Seq: math.MaxUint64}
 
 func formatStreamID(id streamID) string {
-	return strconv.FormatUint(id.ms, 10) + "-" + strconv.FormatUint(id.seq, 10)
+	return strconv.FormatUint(id.MS, 10) + "-" + strconv.FormatUint(id.Seq, 10)
 }
 
 func parseStreamIDString(raw string) (streamID, error) {
-	parts := strings.Split(raw, "-")
-	if len(parts) != 2 {
-		return streamID{}, fmt.Errorf("ERR Invalid stream ID specified as stream command argument")
+	if id, ok := datastruct.ParseStreamID(raw); ok {
+		return id, nil
 	}
-	ms, err := strconv.ParseUint(parts[0], 10, 64)
-	if err != nil {
-		return streamID{}, fmt.Errorf("ERR Invalid stream ID specified as stream command argument")
-	}
-	seq, err := strconv.ParseUint(parts[1], 10, 64)
-	if err != nil {
-		return streamID{}, fmt.Errorf("ERR Invalid stream ID specified as stream command argument")
-	}
-	return streamID{ms: ms, seq: seq}, nil
+	return streamID{}, fmt.Errorf("ERR Invalid stream ID specified as stream command argument")
 }
 
 func parseStreamCursor(raw string) (streamID, error) {
@@ -63,7 +38,7 @@ func parseStreamBound(raw string, end bool) (streamID, error) {
 	case "-":
 		return streamID{}, nil
 	case "+":
-		return streamID{ms: ^uint64(0), seq: ^uint64(0)}, nil
+		return maxStreamID, nil
 	}
 
 	if !strings.Contains(raw, "-") {
@@ -72,60 +47,61 @@ func parseStreamBound(raw string, end bool) (streamID, error) {
 			return streamID{}, fmt.Errorf("ERR Invalid stream ID specified as stream command argument")
 		}
 		if end {
-			return streamID{ms: ms, seq: ^uint64(0)}, nil
+			return streamID{MS: ms, Seq: ^uint64(0)}, nil
 		}
-		return streamID{ms: ms, seq: 0}, nil
+		return streamID{MS: ms, Seq: 0}, nil
 	}
 
 	return parseStreamIDString(raw)
 }
 
 func nextStreamID(s *datastruct.Stream, raw string) (streamID, error) {
-	last := streamID{ms: s.LastMS, seq: s.LastSeq}
+	last := streamID{MS: s.LastMS, Seq: s.LastSeq}
 
 	if raw == "*" {
 		now := uint64(time.Now().UnixMilli())
-		if now < last.ms {
-			now = last.ms
+		if now > last.MS {
+			return streamID{MS: now}, nil
 		}
-		if now == last.ms {
-			return streamID{ms: now, seq: last.seq + 1}, nil
+		if last.Seq < math.MaxUint64 {
+			return streamID{MS: last.MS, Seq: last.Seq + 1}, nil
 		}
-		return streamID{ms: now, seq: 0}, nil
+		if last.MS == math.MaxUint64 {
+			return streamID{}, fmt.Errorf("ERR The stream has exhausted the last possible ID, unable to add more items")
+		}
+		return streamID{MS: last.MS + 1}, nil
 	}
 
-	parts := strings.Split(raw, "-")
-	if len(parts) != 2 {
+	msText, seqText, ok := strings.Cut(raw, "-")
+	if !ok {
 		return streamID{}, fmt.Errorf("ERR Invalid stream ID specified as stream command argument")
 	}
 
-	ms, err := strconv.ParseUint(parts[0], 10, 64)
+	ms, err := strconv.ParseUint(msText, 10, 64)
 	if err != nil {
 		return streamID{}, fmt.Errorf("ERR Invalid stream ID specified as stream command argument")
 	}
 
 	var seq uint64
-	if parts[1] == "*" {
-		if ms < last.ms {
+	if seqText == "*" {
+		if ms < last.MS {
 			return streamID{}, fmt.Errorf("ERR The ID specified in XADD is equal or smaller than the target stream top item")
 		}
-		if ms == last.ms {
-			seq = last.seq + 1
-		} else {
-			seq = 0
+		if ms == last.MS && last.Seq < math.MaxUint64 {
+			seq = last.Seq + 1
 		}
 	} else {
-		seq, err = strconv.ParseUint(parts[1], 10, 64)
+		seq, err = strconv.ParseUint(seqText, 10, 64)
 		if err != nil {
 			return streamID{}, fmt.Errorf("ERR Invalid stream ID specified as stream command argument")
 		}
 	}
 
-	id := streamID{ms: ms, seq: seq}
-	if id.ms == 0 && id.seq == 0 {
+	id := streamID{MS: ms, Seq: seq}
+	if id.MS == 0 && id.Seq == 0 {
 		return streamID{}, fmt.Errorf("ERR The ID specified in XADD must be greater than 0-0")
 	}
-	if compareStreamID(id, last) <= 0 {
+	if id.Compare(last) <= 0 {
 		return streamID{}, fmt.Errorf("ERR The ID specified in XADD is equal or smaller than the target stream top item")
 	}
 	return id, nil
@@ -139,34 +115,61 @@ func cloneStreamFields(fields []string) []string {
 	return out
 }
 
-func cloneStreamEntries(entries []datastruct.StreamEntry) []datastruct.StreamEntry {
-	out := make([]datastruct.StreamEntry, len(entries))
-	for i := range entries {
-		out[i] = datastruct.StreamEntry{
-			ID:     strings.Clone(entries[i].ID),
-			Fields: cloneStreamFields(entries[i].Fields),
+// addStreamEntry leaves the stream unchanged on an invalid ID or a declined
+// memory reservation. A negative budget uses normal transaction accounting.
+func addStreamEntry(stream *datastruct.Stream, rawID string, fields []string, maxLen int, budget int64) (string, int64, error) {
+	id, err := nextStreamID(stream, rawID)
+	if err != nil {
+		return "", 0, err
+	}
+	entry := datastruct.StreamEntry{ID: formatStreamID(id), Fields: fields}
+	var delta int64
+	if budget >= 0 {
+		delta = entry.ApproximateSize()
+		if delta < 0 || delta > budget {
+			return "", 0, nil
 		}
 	}
-	return out
+	entry.Fields = cloneStreamFields(fields)
+	stream.Entries = append(stream.Entries, entry)
+	stream.LastMS, stream.LastSeq = id.MS, id.Seq
+	if maxLen >= 0 && len(stream.Entries) > maxLen {
+		stream.Entries = append([]datastruct.StreamEntry(nil), stream.Entries[len(stream.Entries)-maxLen:]...)
+	}
+	return entry.ID, delta, nil
 }
 
-func (db *Database) xAddLocked(key, rawID string, fields []string, maxLen int, noMkStream bool) (string, error) {
+func (db *Database) XAdd(key, rawID string, fields []string, maxLen int, noMkStream bool) (_ string, err error) {
+	if err = db.lockOpen(); err != nil {
+		return
+	}
+	defer db.operationMu.Unlock()
+
 	if len(fields) == 0 || len(fields)%2 != 0 {
 		return "", fmt.Errorf("ERR wrong number of arguments for 'xadd' command")
 	}
+	var createdID string
+	if db.tryUpdateResident(key, func(dv *datastruct.DataValue, available int64) (int64, bool) {
+		stream, ok := dv.Value.(*datastruct.Stream)
+		if !ok || stream == nil || (maxLen >= 0 && len(stream.Entries) >= maxLen) {
+			return 0, false
+		}
+		id, delta, addErr := addStreamEntry(stream, rawID, fields, maxLen, available)
+		createdID, err = id, addErr
+		return delta, id != ""
+	}) || err != nil {
+		return createdID, err
+	}
+
+	db.beginMutation()
+	defer func() { err = db.finishMutation(err) }()
 	db.getLiveValue(key)
-	if !db.evictIfNeeded() {
-		return "", fmt.Errorf("OOM command not allowed when used memory (%d) > 'maxmemory' (%d)", db.usedMemory, db.maxMemory)
+	if err := db.checkMemoryLimit(); err != nil {
+		return "", err
 	}
 
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
-
-	var memDelta int64
-	var stableKey string
-	var encodedValue []byte
-	var serErr error
-	var createdID string
 
 	sh.lock.Lock()
 	if sh.data == nil {
@@ -179,22 +182,14 @@ func (db *Database) xAddLocked(key, rawID string, fields []string, maxLen int, n
 			sh.lock.Unlock()
 			return "", nil
 		}
-		stableKey = strings.Clone(key)
 		dv = &datastruct.DataValue{ExpireTime: 0, LastAccessedAt: now}
-		sh.data[stableKey] = dv
-		memDelta += int64(len(stableKey))
-	} else {
-		stableKey = key
+		sh.data[strings.Clone(key)] = dv
 	}
 
-	oldSize := dv.ApproximateSize()
 	var stream *datastruct.Stream
 	if dv.Value == nil || (dv.ExpireTime > 0 && now > dv.ExpireTime) {
 		if noMkStream {
-			delete(sh.data, stableKey)
-			if !exists {
-				memDelta -= int64(len(stableKey))
-			}
+			delete(sh.data, key)
 			sh.lock.Unlock()
 			return "", nil
 		}
@@ -205,172 +200,128 @@ func (db *Database) xAddLocked(key, rawID string, fields []string, maxLen int, n
 		sv, ok := dv.Value.(*datastruct.Stream)
 		if !ok {
 			sh.lock.Unlock()
-			return "", fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
+			return "", errWrongType
 		}
 		stream = sv
 	}
 
-	id, err := nextStreamID(stream, rawID)
+	createdID, _, err = addStreamEntry(stream, rawID, fields, maxLen, -1)
 	if err != nil {
 		sh.lock.Unlock()
 		return "", err
 	}
 
-	stream.Entries = append(stream.Entries, datastruct.StreamEntry{
-		ID:     formatStreamID(id),
-		Fields: cloneStreamFields(fields),
-	})
-	stream.LastMS = id.ms
-	stream.LastSeq = id.seq
-	if maxLen >= 0 && len(stream.Entries) > maxLen {
-		stream.Entries = append([]datastruct.StreamEntry(nil), stream.Entries[len(stream.Entries)-maxLen:]...)
-	}
-	createdID = formatStreamID(id)
-
 	dv.LastAccessedAt = now
-	newSize := dv.ApproximateSize()
-	memDelta += newSize - oldSize
-
-	if db.hasPersistence() {
-		b, err := dv.Serialize()
-		if err == nil {
-			encodedValue = b
-		} else {
-			serErr = err
-		}
-	}
 	sh.lock.Unlock()
-
-	if serErr != nil {
-		db.recordPersistenceError(serErr)
-		return "", serErr
+	if err := db.recordChange(key, dv); err != nil {
+		return "", err
 	}
-	if memDelta != 0 {
-		db.updateMemoryUsage(memDelta)
-	}
-	if encodedValue != nil {
-		if err := db.persistencePut(stableKey, encodedValue); err != nil {
-			return "", err
-		}
-	}
-	db.BumpKeyVersions(stableKey)
 	return createdID, nil
 }
 
-func (db *Database) xLenLocked(key string) (int64, error) {
-	db.getLiveValue(key)
+func (db *Database) XLen(key string) (int64, error) {
+	if err := db.lockOpen(); err != nil {
+		return 0, err
+	}
+	defer db.operationMu.Unlock()
 
-	sh := db.getShard(key)
-	now := time.Now().UnixMilli()
-	sh.lock.RLock()
-	dv, exists := sh.data[key]
-	if !exists || dv == nil || (dv.ExpireTime > 0 && now > dv.ExpireTime) {
-		sh.lock.RUnlock()
-		return 0, nil
+	stream, err := borrowValue[datastruct.Stream](db, key)
+	if stream == nil {
+		return 0, err
 	}
-	stream, ok := dv.Value.(*datastruct.Stream)
-	if !ok {
-		sh.lock.RUnlock()
-		return 0, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
-	}
-	n := len(stream.Entries)
-	sh.lock.RUnlock()
-	return int64(n), nil
+	return int64(len(stream.Entries)), nil
 }
 
-func (db *Database) xRangeLocked(key, start, end string, count int, reverse bool) ([]datastruct.StreamEntry, error) {
-	db.getLiveValue(key)
+// streamRange returns a detached window in the requested order. XREAD excludes
+// the lower bound, while XRANGE and XREVRANGE include both endpoints.
+func streamRange(stream *datastruct.Stream, low, high streamID, count int, reverse, after bool) []datastruct.StreamEntry {
+	entries := stream.Entries
+	ordered := stream.OrderedIDs()
+	lower := func(id streamID) bool {
+		return id.Compare(low) > 0 || (!after && id == low)
+	}
+	size := 0
+	if ordered {
+		left := sort.Search(len(entries), func(i int) bool {
+			id, _ := datastruct.ParseStreamID(entries[i].ID)
+			return lower(id)
+		})
+		entries = entries[left:]
+		end := sort.Search(len(entries), func(i int) bool {
+			id, _ := datastruct.ParseStreamID(entries[i].ID)
+			return id.Compare(high) > 0
+		})
+		entries = entries[:end]
+		size = len(entries)
+		if count > 0 {
+			size = min(size, count)
+		}
+	}
+	out := make([]datastruct.StreamEntry, 0, size)
+	for i := 0; i < len(entries); i++ {
+		index := i
+		if reverse {
+			index = len(entries) - 1 - i
+		}
+		entry := entries[index]
+		if !ordered {
+			id, ok := datastruct.ParseStreamID(entry.ID)
+			if !ok || !lower(id) || id.Compare(high) > 0 {
+				continue
+			}
+		}
+		// The strings are immutable. Only the field slice needs a copy.
+		entry.Fields = append([]string{}, entry.Fields...)
+		out = append(out, entry)
+		if count > 0 && len(out) >= count {
+			break
+		}
+	}
+	return out
+}
 
-	startID, err := parseStreamBound(start, false)
+func (db *Database) XRange(key, start, end string, count int, reverse bool) ([]datastruct.StreamEntry, error) {
+	if err := db.lockOpen(); err != nil {
+		return nil, err
+	}
+	defer db.operationMu.Unlock()
+
+	stream, lookupErr := borrowValue[datastruct.Stream](db, key)
+	low, err := parseStreamBound(start, false)
 	if err != nil {
 		return nil, err
 	}
-	endID, err := parseStreamBound(end, true)
+	high, err := parseStreamBound(end, true)
 	if err != nil {
 		return nil, err
 	}
-
-	sh := db.getShard(key)
-	now := time.Now().UnixMilli()
-	sh.lock.RLock()
-	dv, exists := sh.data[key]
-	if !exists || dv == nil || (dv.ExpireTime > 0 && now > dv.ExpireTime) {
-		sh.lock.RUnlock()
+	if lookupErr != nil {
+		return nil, lookupErr
+	}
+	if stream == nil {
 		return []datastruct.StreamEntry{}, nil
 	}
-	stream, ok := dv.Value.(*datastruct.Stream)
-	if !ok {
-		sh.lock.RUnlock()
-		return nil, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
-	}
-
-	out := make([]datastruct.StreamEntry, 0)
-	appendEntry := func(entry datastruct.StreamEntry) bool {
-		out = append(out, datastruct.StreamEntry{
-			ID:     strings.Clone(entry.ID),
-			Fields: cloneStreamFields(entry.Fields),
-		})
-		return count > 0 && len(out) >= count
-	}
-
 	if reverse {
-		for i := len(stream.Entries) - 1; i >= 0; i-- {
-			id, err := parseStreamIDString(stream.Entries[i].ID)
-			if err != nil {
-				continue
-			}
-			if compareStreamID(id, startID) > 0 || compareStreamID(id, endID) < 0 {
-				continue
-			}
-			if appendEntry(stream.Entries[i]) {
-				break
-			}
-		}
-	} else {
-		for i := range stream.Entries {
-			id, err := parseStreamIDString(stream.Entries[i].ID)
-			if err != nil {
-				continue
-			}
-			if compareStreamID(id, startID) < 0 || compareStreamID(id, endID) > 0 {
-				continue
-			}
-			if appendEntry(stream.Entries[i]) {
-				break
-			}
-		}
+		low, high = high, low
 	}
-	sh.lock.RUnlock()
-	return out, nil
+	return streamRange(stream, low, high, count, reverse, false), nil
 }
 
-func (db *Database) xDelLocked(key string, ids []string) (int64, error) {
+func (db *Database) XDel(key string, ids []string) (_ int64, err error) {
+	if err = db.lockMutation(); err != nil {
+		return
+	}
+	defer db.unlockMutation(&err)
+
 	if len(ids) == 0 {
 		return 0, nil
 	}
-	db.getLiveValue(key)
-
-	sh := db.getShard(key)
-	now := time.Now().UnixMilli()
-
-	var memDelta int64
-	var encodedValue []byte
-	var serErr error
+	sh, dv, stream, err := lockExisting[datastruct.Stream](db, key)
+	if stream == nil {
+		return 0, err
+	}
 	var removed int64
 
-	sh.lock.Lock()
-	dv, exists := sh.data[key]
-	if !exists || dv == nil || (dv.ExpireTime > 0 && now > dv.ExpireTime) {
-		sh.lock.Unlock()
-		return 0, nil
-	}
-	stream, ok := dv.Value.(*datastruct.Stream)
-	if !ok {
-		sh.lock.Unlock()
-		return 0, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
-	}
-
-	oldSize := dv.ApproximateSize()
 	toDelete := make(map[string]struct{}, len(ids))
 	for i := range ids {
 		toDelete[ids[i]] = struct{}{}
@@ -388,58 +339,25 @@ func (db *Database) xDelLocked(key string, ids []string) (int64, error) {
 		return 0, nil
 	}
 	stream.Entries = append([]datastruct.StreamEntry(nil), filtered...)
-	dv.LastAccessedAt = now
-	newSize := dv.ApproximateSize()
-	memDelta = newSize - oldSize
-
-	if db.hasPersistence() {
-		b, err := dv.Serialize()
-		if err == nil {
-			encodedValue = b
-		} else {
-			serErr = err
-		}
-	}
+	dv.UpdateLastAccessed()
 	sh.lock.Unlock()
-
-	if serErr != nil {
-		db.recordPersistenceError(serErr)
-		return 0, serErr
+	if err := db.recordChange(key, dv); err != nil {
+		return 0, err
 	}
-	if memDelta != 0 {
-		db.updateMemoryUsage(memDelta)
-	}
-	if encodedValue != nil {
-		if err := db.persistencePut(key, encodedValue); err != nil {
-			return 0, err
-		}
-	}
-	db.BumpKeyVersions(key)
 	return removed, nil
 }
 
-func (db *Database) xTrimLocked(key string, maxLen int) (int64, error) {
-	db.getLiveValue(key)
+func (db *Database) XTrim(key string, maxLen int) (_ int64, err error) {
+	if err = db.lockMutation(); err != nil {
+		return
+	}
+	defer db.unlockMutation(&err)
 
-	sh := db.getShard(key)
-	now := time.Now().UnixMilli()
-
-	var memDelta int64
-	var encodedValue []byte
-	var serErr error
+	sh, dv, stream, err := lockExisting[datastruct.Stream](db, key)
+	if stream == nil {
+		return 0, err
+	}
 	var removed int64
-
-	sh.lock.Lock()
-	dv, exists := sh.data[key]
-	if !exists || dv == nil || (dv.ExpireTime > 0 && now > dv.ExpireTime) {
-		sh.lock.Unlock()
-		return 0, nil
-	}
-	stream, ok := dv.Value.(*datastruct.Stream)
-	if !ok {
-		sh.lock.Unlock()
-		return 0, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
-	}
 	if maxLen < 0 {
 		sh.lock.Unlock()
 		return 0, fmt.Errorf("ERR value is out of range, must be positive")
@@ -449,36 +367,13 @@ func (db *Database) xTrimLocked(key string, maxLen int) (int64, error) {
 		return 0, nil
 	}
 
-	oldSize := dv.ApproximateSize()
 	removed = int64(len(stream.Entries) - maxLen)
 	stream.Entries = append([]datastruct.StreamEntry(nil), stream.Entries[len(stream.Entries)-maxLen:]...)
-	dv.LastAccessedAt = now
-	newSize := dv.ApproximateSize()
-	memDelta = newSize - oldSize
-
-	if db.hasPersistence() {
-		b, err := dv.Serialize()
-		if err == nil {
-			encodedValue = b
-		} else {
-			serErr = err
-		}
-	}
+	dv.UpdateLastAccessed()
 	sh.lock.Unlock()
-
-	if serErr != nil {
-		db.recordPersistenceError(serErr)
-		return 0, serErr
+	if err := db.recordChange(key, dv); err != nil {
+		return 0, err
 	}
-	if memDelta != 0 {
-		db.updateMemoryUsage(memDelta)
-	}
-	if encodedValue != nil {
-		if err := db.persistencePut(key, encodedValue); err != nil {
-			return 0, err
-		}
-	}
-	db.BumpKeyVersions(key)
 	return removed, nil
 }
 
@@ -489,89 +384,53 @@ type XReadResult struct {
 }
 
 // XRead 从多个 stream 读取数据（从指定 id 之后开始）
-func (db *Database) xReadLocked(keys []string, ids []string, count int) ([]XReadResult, error) {
+func (db *Database) XRead(keys []string, ids []string, count int) ([]XReadResult, error) {
+	if err := db.lockOpen(); err != nil {
+		return nil, err
+	}
+	defer db.operationMu.Unlock()
+
 	if len(keys) == 0 || len(keys) != len(ids) {
 		return nil, fmt.Errorf("ERR Unbalanced XREAD list of streams: for each stream key an ID must be specified")
 	}
-	now := time.Now().UnixMilli()
 	results := make([]XReadResult, 0, len(keys))
-
-	for ki := range keys {
-		key := keys[ki]
-		rawID := ids[ki]
-		db.getLiveValue(key)
-
-		// Resolve "$" to the current last ID of the stream
-		if rawID == "$" {
-			sh := db.getShard(key)
-			sh.lock.RLock()
-			dv2, exists2 := sh.data[key]
-			if exists2 && dv2 != nil {
-				if s, ok := dv2.Value.(*datastruct.Stream); ok && len(s.Entries) > 0 {
-					rawID = s.Entries[len(s.Entries)-1].ID
-				} else {
-					rawID = "0-0"
-				}
-			} else {
-				rawID = "0-0"
+	for i, key := range keys {
+		stream, lookupErr := borrowValue[datastruct.Stream](db, key)
+		raw := ids[i]
+		if raw == "$" {
+			raw = "0-0"
+			if stream != nil && len(stream.Entries) > 0 {
+				raw = stream.Entries[len(stream.Entries)-1].ID
 			}
-			sh.lock.RUnlock()
 		}
-
-		startID, err := parseStreamBound(rawID, false)
+		cursor, err := parseStreamBound(raw, false)
 		if err != nil {
 			return nil, err
 		}
-
-		sh := db.getShard(key)
-		sh.lock.RLock()
-		dv, exists := sh.data[key]
-		if !exists || dv == nil || (dv.ExpireTime > 0 && now > dv.ExpireTime) {
-			sh.lock.RUnlock()
+		if lookupErr != nil {
+			return nil, lookupErr
+		}
+		if stream == nil {
 			continue
 		}
-		stream, ok := dv.Value.(*datastruct.Stream)
-		if !ok {
-			sh.lock.RUnlock()
-			return nil, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
-		}
-
-		out := make([]datastruct.StreamEntry, 0)
-		for i := range stream.Entries {
-			id, parseErr := parseStreamIDString(stream.Entries[i].ID)
-			if parseErr != nil {
-				continue
-			}
-			if compareStreamID(id, startID) <= 0 {
-				continue
-			}
-			out = append(out, datastruct.StreamEntry{
-				ID:     strings.Clone(stream.Entries[i].ID),
-				Fields: cloneStreamFields(stream.Entries[i].Fields),
-			})
-			if count > 0 && len(out) >= count {
-				break
-			}
-		}
-		sh.lock.RUnlock()
-
-		if len(out) > 0 {
-			results = append(results, XReadResult{Key: key, Entries: out})
+		entries := streamRange(stream, cursor, maxStreamID, count, false, true)
+		if len(entries) > 0 {
+			results = append(results, XReadResult{Key: key, Entries: entries})
 		}
 	}
-
 	return results, nil
 }
 
 // XGroupCreate 创建消费者组
-func (db *Database) xGroupCreateLocked(key, groupName, startID string, mkStream bool) error {
+func (db *Database) XGroupCreate(key, groupName, startID string, mkStream bool) (err error) {
+	if err = db.lockMutation(); err != nil {
+		return
+	}
+	defer db.unlockMutation(&err)
+
 	db.getLiveValue(key)
 	sh := db.getShard(key)
 	now := time.Now().UnixMilli()
-
-	var memDelta int64
-	var encodedValue []byte
-	var serErr error
 
 	sh.lock.Lock()
 	if sh.data == nil {
@@ -579,7 +438,6 @@ func (db *Database) xGroupCreateLocked(key, groupName, startID string, mkStream 
 	}
 
 	var stream *datastruct.Stream
-	var oldSize int64
 
 	dv, exists := sh.data[key]
 	if !exists || dv == nil || (dv.ExpireTime > 0 && now > dv.ExpireTime) {
@@ -587,19 +445,16 @@ func (db *Database) xGroupCreateLocked(key, groupName, startID string, mkStream 
 			sh.lock.Unlock()
 			return fmt.Errorf("ERR The XGROUP subcommand requires the key to exist. Note that for CREATE you may want to use the MKSTREAM option to create an empty stream automatically.")
 		}
-		stableKey := strings.Clone(key)
 		stream = &datastruct.Stream{}
 		dv = &datastruct.DataValue{ExpireTime: 0, LastAccessedAt: now, Value: stream}
-		sh.data[stableKey] = dv
-		memDelta += int64(len(stableKey))
+		sh.data[strings.Clone(key)] = dv
 	} else {
 		var ok bool
 		stream, ok = dv.Value.(*datastruct.Stream)
 		if !ok {
 			sh.lock.Unlock()
-			return fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
+			return errWrongType
 		}
-		oldSize = dv.ApproximateSize()
 		// Check if group already exists
 		for _, g := range stream.Groups {
 			if g.Name == groupName {
@@ -611,7 +466,7 @@ func (db *Database) xGroupCreateLocked(key, groupName, startID string, mkStream 
 
 	var groupID streamID
 	if startID == "$" {
-		groupID = streamID{ms: stream.LastMS, seq: stream.LastSeq}
+		groupID = streamID{MS: stream.LastMS, Seq: stream.LastSeq}
 	} else {
 		var err error
 		groupID, err = parseStreamCursor(startID)
@@ -626,59 +481,23 @@ func (db *Database) xGroupCreateLocked(key, groupName, startID string, mkStream 
 	}
 	stream.Groups = append(stream.Groups, newGroup)
 	dv.LastAccessedAt = now
-	newSize := dv.ApproximateSize()
-	memDelta = newSize - oldSize
-
-	if db.hasPersistence() {
-		b, err := dv.Serialize()
-		if err == nil {
-			encodedValue = b
-		} else {
-			serErr = err
-		}
-	}
 	sh.lock.Unlock()
-
-	if serErr != nil {
-		db.recordPersistenceError(serErr)
-		return nil
-	}
-	if memDelta != 0 {
-		db.updateMemoryUsage(memDelta)
-	}
-	if encodedValue != nil {
-		if err := db.persistencePut(key, encodedValue); err != nil {
-			return err
-		}
-	}
-	db.BumpKeyVersions(key)
-	return nil
+	return db.recordChange(key, dv)
 }
 
 // XGroupDestroy 销毁消费者组
-func (db *Database) xGroupDestroyLocked(key, groupName string) (int64, error) {
-	db.getLiveValue(key)
-	sh := db.getShard(key)
-	now := time.Now().UnixMilli()
+func (db *Database) XGroupDestroy(key, groupName string) (_ int64, err error) {
+	if err = db.lockMutation(); err != nil {
+		return
+	}
+	defer db.unlockMutation(&err)
 
-	var memDelta int64
-	var encodedValue []byte
-	var serErr error
+	sh, dv, stream, err := lockExisting[datastruct.Stream](db, key)
+	if stream == nil {
+		return 0, err
+	}
 	var destroyed int64
 
-	sh.lock.Lock()
-	dv, exists := sh.data[key]
-	if !exists || dv == nil || (dv.ExpireTime > 0 && now > dv.ExpireTime) {
-		sh.lock.Unlock()
-		return 0, nil
-	}
-	stream, ok := dv.Value.(*datastruct.Stream)
-	if !ok {
-		sh.lock.Unlock()
-		return 0, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
-	}
-
-	oldSize := dv.ApproximateSize()
 	for i := range stream.Groups {
 		if stream.Groups[i].Name == groupName {
 			stream.Groups = append(stream.Groups[:i], stream.Groups[i+1:]...)
@@ -691,56 +510,27 @@ func (db *Database) xGroupDestroyLocked(key, groupName string) (int64, error) {
 		return 0, nil
 	}
 
-	dv.LastAccessedAt = now
-	newSize := dv.ApproximateSize()
-	memDelta = newSize - oldSize
-
-	if db.hasPersistence() {
-		b, err := dv.Serialize()
-		if err == nil {
-			encodedValue = b
-		} else {
-			serErr = err
-		}
-	}
+	dv.UpdateLastAccessed()
 	sh.lock.Unlock()
-
-	if serErr != nil {
-		db.recordPersistenceError(serErr)
-		return 0, serErr
+	if err := db.recordChange(key, dv); err != nil {
+		return 0, err
 	}
-	if memDelta != 0 {
-		db.updateMemoryUsage(memDelta)
-	}
-	if encodedValue != nil {
-		if err := db.persistencePut(key, encodedValue); err != nil {
-			return 0, err
-		}
-	}
-	db.BumpKeyVersions(key)
 	return destroyed, nil
 }
 
 // XGroupSetID 设置消费者组最后投递 ID
-func (db *Database) xGroupSetIDLocked(key, groupName, lastID string) error {
-	db.getLiveValue(key)
-	sh := db.getShard(key)
-	now := time.Now().UnixMilli()
-
-	var memDelta int64
-	var encodedValue []byte
-	var serErr error
-
-	sh.lock.Lock()
-	dv, exists := sh.data[key]
-	if !exists || dv == nil || (dv.ExpireTime > 0 && now > dv.ExpireTime) {
-		sh.lock.Unlock()
-		return fmt.Errorf("ERR no such key")
+func (db *Database) XGroupSetID(key, groupName, lastID string) (err error) {
+	if err = db.lockMutation(); err != nil {
+		return
 	}
-	stream, ok := dv.Value.(*datastruct.Stream)
-	if !ok {
-		sh.lock.Unlock()
-		return fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
+	defer db.unlockMutation(&err)
+
+	sh, dv, stream, err := lockExisting[datastruct.Stream](db, key)
+	if err != nil {
+		return err
+	}
+	if stream == nil {
+		return fmt.Errorf("ERR no such key")
 	}
 
 	group := stream.FindGroup(groupName)
@@ -751,7 +541,7 @@ func (db *Database) xGroupSetIDLocked(key, groupName, lastID string) error {
 
 	var groupID streamID
 	if lastID == "$" {
-		groupID = streamID{ms: stream.LastMS, seq: stream.LastSeq}
+		groupID = streamID{MS: stream.LastMS, Seq: stream.LastSeq}
 	} else {
 		var err error
 		groupID, err = parseStreamBound(lastID, false)
@@ -761,40 +551,25 @@ func (db *Database) xGroupSetIDLocked(key, groupName, lastID string) error {
 		}
 	}
 
-	oldSize := dv.ApproximateSize()
 	group.LastDeliveredID = formatStreamID(groupID)
-	dv.LastAccessedAt = now
-	newSize := dv.ApproximateSize()
-	memDelta = newSize - oldSize
-
-	if db.hasPersistence() {
-		b, err := dv.Serialize()
-		if err == nil {
-			encodedValue = b
-		} else {
-			serErr = err
-		}
-	}
+	dv.UpdateLastAccessed()
 	sh.lock.Unlock()
-
-	if serErr != nil {
-		db.recordPersistenceError(serErr)
-		return serErr
-	}
-	if memDelta != 0 {
-		db.updateMemoryUsage(memDelta)
-	}
-	if encodedValue != nil {
-		if err := db.persistencePut(key, encodedValue); err != nil {
-			return err
-		}
-	}
-	db.BumpKeyVersions(key)
-	return nil
+	return db.recordChange(key, dv)
 }
 
 // XReadGroup 从消费者组读取数据
-func (db *Database) xReadGroupLocked(groupName, consumerName, key string, id string, count int, blockMs int64, noAck bool) ([]datastruct.StreamEntry, error) {
+func (db *Database) XReadGroup(groupName, consumerName, key, id string, count int, noAck bool) ([]datastruct.StreamEntry, error) {
+	return db.XReadGroupAttempt(groupName, consumerName, key, id, count, noAck, false)
+}
+
+// XReadGroupAttempt records the consumer on the first attempt of each command.
+// A retry of the same blocked request must not publish another empty read.
+func (db *Database) XReadGroupAttempt(groupName, consumerName, key, id string, count int, noAck, retry bool) (_ []datastruct.StreamEntry, err error) {
+	if err = db.lockMutation(); err != nil {
+		return
+	}
+	defer db.unlockMutation(&err)
+
 	history := id != ">"
 	var startID streamID
 	if history {
@@ -804,25 +579,14 @@ func (db *Database) xReadGroupLocked(groupName, consumerName, key string, id str
 			return nil, err
 		}
 	}
-	db.getLiveValue(key)
-	sh := db.getShard(key)
-	now := time.Now().UnixMilli()
-
-	var memDelta int64
-	var encodedValue []byte
-	var serErr error
-
-	sh.lock.Lock()
-	dv, exists := sh.data[key]
-	if !exists || dv == nil || (dv.ExpireTime > 0 && now > dv.ExpireTime) {
-		sh.lock.Unlock()
+	sh, dv, stream, err := lockExisting[datastruct.Stream](db, key)
+	if err != nil {
+		return nil, err
+	}
+	if stream == nil {
 		return nil, fmt.Errorf("NOGROUP No such consumer group '%s' for key name '%s'", groupName, key)
 	}
-	stream, ok := dv.Value.(*datastruct.Stream)
-	if !ok {
-		sh.lock.Unlock()
-		return nil, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
-	}
+	now := time.Now().UnixMilli()
 
 	group := stream.FindGroup(groupName)
 	if group == nil {
@@ -838,16 +602,7 @@ func (db *Database) xReadGroupLocked(groupName, consumerName, key string, id str
 			return nil, err
 		}
 	}
-	oldSize := dv.ApproximateSize()
 	consumer := group.FindConsumer(consumerName)
-	if consumer == nil {
-		group.Consumers = append(group.Consumers, datastruct.Consumer{
-			Name:     strings.Clone(consumerName),
-			SeenTime: now,
-		})
-	} else {
-		consumer.SeenTime = now
-	}
 
 	// Older versions could persist several PEL rows for one ID. Retain the
 	// latest delivery's owner and metadata before applying this delivery.
@@ -863,14 +618,16 @@ func (db *Database) xReadGroupLocked(groupName, consumerName, key string, id str
 		pendingByID[entry.ID] = len(pending)
 		pending = append(pending, entry)
 	}
+	legacyPendingChanged := len(pending) != len(group.Pel)
 	group.Pel = pending
+	pendingLess := func(i, j int) bool {
+		a, _ := parseStreamIDString(group.Pel[i].ID)
+		b, _ := parseStreamIDString(group.Pel[j].ID)
+		return a.Compare(b) < 0
+	}
 	out := make([]datastruct.StreamEntry, 0)
 	if history {
-		sort.Slice(group.Pel, func(i, j int) bool {
-			a, _ := parseStreamIDString(group.Pel[i].ID)
-			b, _ := parseStreamIDString(group.Pel[j].ID)
-			return compareStreamID(a, b) < 0
-		})
+		sort.Slice(group.Pel, pendingLess)
 		entriesByID := make(map[string]datastruct.StreamEntry, len(stream.Entries))
 		for _, entry := range stream.Entries {
 			entriesByID[entry.ID] = entry
@@ -878,7 +635,7 @@ func (db *Database) xReadGroupLocked(groupName, consumerName, key string, id str
 		for i := range group.Pel {
 			entry := &group.Pel[i]
 			entryID, err := parseStreamIDString(entry.ID)
-			if err != nil || entry.ConsumerName != consumerName || compareStreamID(entryID, startID) <= 0 {
+			if err != nil || entry.ConsumerName != consumerName || entryID.Compare(startID) <= 0 {
 				continue
 			}
 			result := datastruct.StreamEntry{ID: strings.Clone(entry.ID)}
@@ -893,15 +650,8 @@ func (db *Database) xReadGroupLocked(groupName, consumerName, key string, id str
 			}
 		}
 	} else {
-		for _, entry := range stream.Entries {
-			entryID, err := parseStreamIDString(entry.ID)
-			if err != nil || compareStreamID(entryID, startID) <= 0 {
-				continue
-			}
-			out = append(out, datastruct.StreamEntry{
-				ID:     strings.Clone(entry.ID),
-				Fields: cloneStreamFields(entry.Fields),
-			})
+		out = streamRange(stream, startID, maxStreamID, count, false, true)
+		for _, entry := range out {
 			if !noAck {
 				pending := datastruct.PendingEntry{
 					ID:            entry.ID,
@@ -917,69 +667,43 @@ func (db *Database) xReadGroupLocked(groupName, consumerName, key string, id str
 				}
 			}
 			group.LastDeliveredID = entry.ID
-			if count > 0 && len(out) >= count {
-				break
-			}
 		}
-		sort.Slice(group.Pel, func(i, j int) bool {
-			a, _ := parseStreamIDString(group.Pel[i].ID)
-			b, _ := parseStreamIDString(group.Pel[j].ID)
-			return compareStreamID(a, b) < 0
+		if retry && len(out) == 0 && consumer != nil && !legacyPendingChanged && sort.SliceIsSorted(group.Pel, pendingLess) {
+			sh.lock.Unlock()
+			return out, nil
+		}
+		sort.Slice(group.Pel, pendingLess)
+	}
+
+	if consumer == nil {
+		group.Consumers = append(group.Consumers, datastruct.Consumer{
+			Name:     strings.Clone(consumerName),
+			SeenTime: now,
 		})
+	} else {
+		consumer.SeenTime = now
 	}
 
 	dv.LastAccessedAt = now
-	newSize := dv.ApproximateSize()
-	memDelta = newSize - oldSize
-
-	if db.hasPersistence() {
-		b, err := dv.Serialize()
-		if err == nil {
-			encodedValue = b
-		} else {
-			serErr = err
-		}
-	}
 	sh.lock.Unlock()
-
-	if serErr != nil {
-		db.recordPersistenceError(serErr)
-		return nil, serErr
+	if err := db.recordChange(key, dv); err != nil {
+		return nil, err
 	}
-	if memDelta != 0 {
-		db.updateMemoryUsage(memDelta)
-	}
-	if encodedValue != nil {
-		if err := db.persistencePut(key, encodedValue); err != nil {
-			return nil, err
-		}
-	}
-	db.BumpKeyVersions(key)
 	return out, nil
 }
 
 // XAck 确认消费组消息
-func (db *Database) xAckLocked(key, groupName string, ids []string) (int64, error) {
-	db.getLiveValue(key)
-	sh := db.getShard(key)
-	now := time.Now().UnixMilli()
+func (db *Database) XAck(key, groupName string, ids []string) (_ int64, err error) {
+	if err = db.lockMutation(); err != nil {
+		return
+	}
+	defer db.unlockMutation(&err)
 
-	var memDelta int64
-	var encodedValue []byte
-	var serErr error
+	sh, dv, stream, err := lockExisting[datastruct.Stream](db, key)
+	if stream == nil {
+		return 0, err
+	}
 	var acknowledged int64
-
-	sh.lock.Lock()
-	dv, exists := sh.data[key]
-	if !exists || dv == nil || (dv.ExpireTime > 0 && now > dv.ExpireTime) {
-		sh.lock.Unlock()
-		return 0, nil
-	}
-	stream, ok := dv.Value.(*datastruct.Stream)
-	if !ok {
-		sh.lock.Unlock()
-		return 0, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
-	}
 
 	group := stream.FindGroup(groupName)
 	if group == nil {
@@ -987,40 +711,17 @@ func (db *Database) xAckLocked(key, groupName string, ids []string) (int64, erro
 		return 0, nil
 	}
 
-	oldSize := dv.ApproximateSize()
 	for _, id := range ids {
 		if group.RemovePelEntry(id) {
 			acknowledged++
 		}
 	}
 
-	dv.LastAccessedAt = now
-	newSize := dv.ApproximateSize()
-	memDelta = newSize - oldSize
-
-	if db.hasPersistence() {
-		b, err := dv.Serialize()
-		if err == nil {
-			encodedValue = b
-		} else {
-			serErr = err
-		}
-	}
+	dv.UpdateLastAccessed()
 	sh.lock.Unlock()
-
-	if serErr != nil {
-		db.recordPersistenceError(serErr)
-		return 0, serErr
+	if err := db.recordChange(key, dv); err != nil {
+		return 0, err
 	}
-	if memDelta != 0 {
-		db.updateMemoryUsage(memDelta)
-	}
-	if encodedValue != nil {
-		if err := db.persistencePut(key, encodedValue); err != nil {
-			return 0, err
-		}
-	}
-	db.BumpKeyVersions(key)
 	return acknowledged, nil
 }
 
@@ -1041,26 +742,19 @@ type XPendingDetail struct {
 }
 
 // XPending 获取 PEL 信息
-func (db *Database) xPendingLocked(key, groupName string, start, end string, count int, consumer string) (interface{}, error) {
-	db.getLiveValue(key)
-	sh := db.getShard(key)
+func (db *Database) XPending(key, groupName string, start, end string, count int, consumer string) (interface{}, error) {
+	if err := db.lockOpen(); err != nil {
+		return nil, err
+	}
+	defer db.operationMu.Unlock()
+
+	stream, err := borrowValue[datastruct.Stream](db, key)
+	if stream == nil {
+		return nil, err
+	}
 	now := time.Now().UnixMilli()
-
-	sh.lock.RLock()
-	dv, exists := sh.data[key]
-	if !exists || dv == nil || (dv.ExpireTime > 0 && now > dv.ExpireTime) {
-		sh.lock.RUnlock()
-		return nil, nil
-	}
-	stream, ok := dv.Value.(*datastruct.Stream)
-	if !ok {
-		sh.lock.RUnlock()
-		return nil, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
-	}
-
 	group := stream.FindGroup(groupName)
 	if group == nil {
-		sh.lock.RUnlock()
 		return nil, nil
 	}
 
@@ -1077,7 +771,6 @@ func (db *Database) xPendingLocked(key, groupName string, start, end string, cou
 		for _, pe := range group.Pel {
 			summary.ConsumerMap[pe.ConsumerName]++
 		}
-		sh.lock.RUnlock()
 		return summary, nil
 	}
 
@@ -1088,7 +781,7 @@ func (db *Database) xPendingLocked(key, groupName string, start, end string, cou
 	}
 	endID, err := parseStreamIDString(end)
 	if err != nil {
-		endID = streamID{ms: ^uint64(0), seq: ^uint64(0)}
+		endID = maxStreamID
 	}
 
 	details := make([]XPendingDetail, 0)
@@ -1100,7 +793,7 @@ func (db *Database) xPendingLocked(key, groupName string, start, end string, cou
 		if parseErr != nil {
 			continue
 		}
-		if compareStreamID(pid, startID) < 0 || compareStreamID(pid, endID) > 0 {
+		if pid.Compare(startID) < 0 || pid.Compare(endID) > 0 {
 			continue
 		}
 		details = append(details, XPendingDetail{
@@ -1113,174 +806,5 @@ func (db *Database) xPendingLocked(key, groupName string, start, end string, cou
 			break
 		}
 	}
-	sh.lock.RUnlock()
 	return details, nil
-}
-
-func (db *Database) XAdd(key, rawID string, fields []string, maxLen int, noMkStream bool) (result0 string, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.xAddLocked(key, rawID, fields, maxLen, noMkStream)
-}
-
-func (db *Database) XLen(key string) (result0 int64, err error) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-	return db.xLenLocked(key)
-}
-
-func (db *Database) XRange(key, start, end string, count int, reverse bool) (result0 []datastruct.StreamEntry, err error) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-	return db.xRangeLocked(key, start, end, count, reverse)
-}
-
-func (db *Database) XDel(key string, ids []string) (result0 int64, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.xDelLocked(key, ids)
-}
-
-func (db *Database) XTrim(key string, maxLen int) (result0 int64, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.xTrimLocked(key, maxLen)
-}
-
-func (db *Database) XRead(keys []string, ids []string, count int) (result0 []XReadResult, err error) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-	return db.xReadLocked(keys, ids, count)
-}
-
-func (db *Database) XGroupCreate(key, groupName, startID string, mkStream bool) (err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.xGroupCreateLocked(key, groupName, startID, mkStream)
-}
-
-func (db *Database) XGroupDestroy(key, groupName string) (result0 int64, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.xGroupDestroyLocked(key, groupName)
-}
-
-func (db *Database) XGroupSetID(key, groupName, lastID string) (err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.xGroupSetIDLocked(key, groupName, lastID)
-}
-
-func (db *Database) XReadGroup(groupName, consumerName, key string, id string, count int, blockMs int64, noAck bool) (result0 []datastruct.StreamEntry, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.xReadGroupLocked(groupName, consumerName, key, id, count, blockMs, noAck)
-}
-
-func (db *Database) XAck(key, groupName string, ids []string) (result0 int64, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.xAckLocked(key, groupName, ids)
-}
-
-func (db *Database) XPending(key, groupName string, start, end string, count int, consumer string) (result0 interface{}, err error) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-	return db.xPendingLocked(key, groupName, start, end, count, consumer)
 }

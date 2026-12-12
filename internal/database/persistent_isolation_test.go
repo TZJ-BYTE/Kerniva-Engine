@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
-	"github.com/TZJ-BYTE/Kerniva/internal/rustengine"
+	"github.com/TZJ-BYTE/Kerniva/internal/golog"
 )
 
 type persistentWriteBarrier struct {
@@ -23,7 +23,7 @@ func blockPersistentKey(t *testing.T, db *Database, key string, commitErr error)
 	t.Helper()
 	barrier := &persistentWriteBarrier{entered: make(chan struct{}), release: make(chan struct{})}
 	writeBatch := db.writeBatch
-	db.writeBatch = func(operations []rustengine.WriteOp) error {
+	db.writeBatch = func(operations []golog.WriteOp) error {
 		if len(operations) == 1 && string(operations[0].Key) == key {
 			if barrier.calls.Add(1) == 1 {
 				close(barrier.entered)
@@ -309,7 +309,7 @@ func TestPersistentFailedCommitWakesSameKeyReadersAndWriter(t *testing.T) {
 	forced := errors.New("injected first commit failure")
 	barrier := &persistentWriteBarrier{entered: make(chan struct{}), release: make(chan struct{})}
 	writeBatch := db.writeBatch
-	db.writeBatch = func(operations []rustengine.WriteOp) error {
+	db.writeBatch = func(operations []golog.WriteOp) error {
 		if len(operations) == 1 && string(operations[0].Key) == key {
 			if barrier.calls.Add(1) == 1 {
 				close(barrier.entered)
@@ -511,16 +511,16 @@ func TestPersistentTTLReadRetainsExclusiveFallbackAcrossDeadline(t *testing.T) {
 	if _, err := db.SetStringBytesWithOptions([]byte("ttl"), []byte("old"), 60_000, false, false, false); err != nil {
 		t.Fatal(err)
 	}
-	parallel := db.beginKeyOperation("ttl", false)
-	if parallel {
-		db.endKeyOperation("ttl", false, parallel)
+	stripe := db.beginKeyRead("ttl")
+	if stripe != nil {
+		db.endKeyOperation(stripe, false)
 		t.Fatal("persistent TTL key entered shared lookup")
 	}
 	// Move the deadline past while holding the entry-point lock. The normal
 	// getter must remove the expired value under this exclusive ownership.
 	db.shards[getShardIndex("ttl")].data["ttl"].ExpireTime = time.Now().Add(-time.Second).UnixMilli()
-	_, found, err := db.getStringBytesCopyLocked([]byte("ttl"))
-	db.endKeyOperation("ttl", false, parallel)
+	_, found, err := db.borrowStringBytes([]byte("ttl"))
+	db.endKeyOperation(stripe, false)
 	if err != nil || found {
 		t.Fatalf("expired lookup = found %v, %v", found, err)
 	}

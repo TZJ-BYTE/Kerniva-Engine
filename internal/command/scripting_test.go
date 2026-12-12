@@ -219,3 +219,24 @@ func sha1Hex(source string) string {
 	sum := sha1.Sum([]byte(source))
 	return hex.EncodeToString(sum[:])
 }
+func TestStandaloneDatabasesKeepSeparateScriptCaches(t *testing.T) {
+	first := database.NewDatabase(0)
+	second := database.NewDatabase(0)
+	t.Cleanup(func() { _ = first.Close() })
+	t.Cleanup(func() { _ = second.Close() })
+
+	eval, evalSHA := &command.EvalCommand{}, &command.EvalShaCommand{}
+	const source = "return 'local'"
+	sha := []byte(sha1Hex(source))
+	args := [][]byte{sha, []byte("0")}
+	assertRespString(t, eval.Execute(first, [][]byte{[]byte(source), []byte("0")}), '$', "local")
+	assertRespString(t, evalSHA.Execute(first, args), '$', "local")
+
+	missing := evalSHA.Execute(second, args)
+	defer protocol.ReleaseResponse(missing)
+	if missing.Type != '-' || missing.Error == nil || !strings.HasPrefix(missing.Error.Error(), "NOSCRIPT") {
+		t.Fatalf("standalone database read another database's script: %#v", missing)
+	}
+	assertRespString(t, (&command.ScriptCommand{}).Execute(second, [][]byte{[]byte("FLUSH")}), '+', "OK")
+	assertRespString(t, evalSHA.Execute(first, args), '$', "local")
+}

@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/TZJ-BYTE/Kerniva/internal/latencyclock"
 )
 
 type mixedOptions struct {
@@ -519,13 +521,13 @@ func measureRate(address string, clients int, duration time.Duration, o *mixedOp
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	started := time.Now().UTC().Format(time.RFC3339Nano)
-	epoch = clockNow()
+	epoch = latencyclock.Now()
 	close(start)
 	done.Wait()
-	for remaining := duration - clockElapsed(epoch); remaining > 0; remaining = duration - clockElapsed(epoch) {
+	for remaining := duration - latencyclock.Since(epoch); remaining > 0; remaining = duration - latencyclock.Since(epoch) {
 		time.Sleep(remaining)
 	}
-	elapsed := clockElapsed(epoch)
+	elapsed := latencyclock.Since(epoch)
 	close(events)
 	output := <-collected
 	runtime.ReadMemStats(&after)
@@ -594,7 +596,7 @@ func runRateWorker(trace *workerTrace, worker, clients int, total int64, duratio
 			flush()
 			second = nextSecond
 		}
-		for remaining := planned - clockElapsed(*epoch); remaining > 0; remaining = planned - clockElapsed(*epoch) {
+		for remaining := planned - latencyclock.Since(*epoch); remaining > 0; remaining = planned - latencyclock.Since(*epoch) {
 			time.Sleep(remaining)
 		}
 		write, keyIndex := selectOperation(index, o)
@@ -605,11 +607,11 @@ func runRateWorker(trace *workerTrace, worker, clients int, total int64, duratio
 		operation.counts.Offered++
 		if conn == nil {
 			resumeAt := min(nextDialAt, planned+o.timeout)
-			for remaining := resumeAt - clockElapsed(*epoch); remaining > 0; remaining = resumeAt - clockElapsed(*epoch) {
+			for remaining := resumeAt - latencyclock.Since(*epoch); remaining > 0; remaining = resumeAt - latencyclock.Since(*epoch) {
 				time.Sleep(remaining)
 			}
 		}
-		queueDelay := max(clockElapsed(*epoch)-planned, 0)
+		queueDelay := max(latencyclock.Since(*epoch)-planned, 0)
 		operation.queue.record(queueDelay)
 		if queueDelay >= o.timeout {
 			operation.counts.QueueTimeouts++
@@ -640,7 +642,7 @@ func runRateWorker(trace *workerTrace, worker, clients int, total int64, duratio
 		}
 		keyValue(keyIndex, o.seed, expected[:])
 		request = mixedRequest(request, key, expected[:], write)
-		remaining := o.timeout - (clockElapsed(*epoch) - planned)
+		remaining := o.timeout - (latencyclock.Since(*epoch) - planned)
 		var err error
 		if conn == nil {
 			operation.counts.ReconnectAttempts++
@@ -654,7 +656,7 @@ func runRateWorker(trace *workerTrace, worker, clients int, total int64, duratio
 			}
 		}
 		if err == nil {
-			remaining = o.timeout - (clockElapsed(*epoch) - planned)
+			remaining = o.timeout - (latencyclock.Since(*epoch) - planned)
 			if remaining <= 0 {
 				err = os.ErrDeadlineExceeded
 			} else {
@@ -667,18 +669,18 @@ func runRateWorker(trace *workerTrace, worker, clients int, total int64, duratio
 			if trace != nil {
 				trace.connOrdinal++
 			}
-			sendStart = clockElapsed(*epoch)
+			sendStart = latencyclock.Since(*epoch)
 			if sendStart < duration {
 				operation.counts.SentInWindow++
 			}
 			err = mixedExchange(conn, reader, request, replyValue, payload[:], write)
 		}
-		latency := clockElapsed(*epoch) - planned
+		latency := latencyclock.Since(*epoch) - planned
 		operation.observed.record(latency)
 		if err == nil {
 			operation.counts.Succeeded++
 			operation.success.record(latency)
-			if clockElapsed(*epoch) < duration {
+			if latencyclock.Since(*epoch) < duration {
 				operation.counts.SucceededInWindow++
 			}
 			if trace != nil {
@@ -709,7 +711,7 @@ func runRateWorker(trace *workerTrace, worker, clients int, total int64, duratio
 			conn.Close()
 			conn = nil
 		}
-		nextDialAt = clockElapsed(*epoch) + o.reconnectBackoff
+		nextDialAt = latencyclock.Since(*epoch) + o.reconnectBackoff
 	}
 	flush()
 }

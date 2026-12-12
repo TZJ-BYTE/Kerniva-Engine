@@ -13,7 +13,6 @@ import (
 	"github.com/TZJ-BYTE/Kerniva/config"
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
 	"github.com/TZJ-BYTE/Kerniva/internal/golog"
-	"github.com/TZJ-BYTE/Kerniva/internal/rustengine"
 )
 
 func init() {
@@ -55,6 +54,12 @@ type shard struct {
 
 // Database 数据库结构
 type Database struct {
+	// Keep this atomic counter first for 64-bit alignment on 32-bit targets.
+	usedMemory int64
+
+	gate        executionGate
+	scriptCache ScriptCache
+	manager     *DBManager
 	operationMu sync.RWMutex
 	hotLocks    [ShardCount]sync.RWMutex
 	// Each hot lock protects its pending entries. Only durable string writes
@@ -71,13 +76,11 @@ type Database struct {
 
 	// Go 写前日志（可选）
 	goLog                *golog.Writer
-	writeBatch           func([]rustengine.WriteOp) error
+	writeBatch           func([]golog.WriteOp) error
 	config               *DatabaseConfig
-	keyHeat              *KeyTopK
 	persistenceLastError atomic.Value
 
 	// 内存管理
-	usedMemory     int64 // 当前使用内存（字节），原子操作
 	pendingMemory  atomic.Int64
 	maxMemory      int64  // 最大内存限制（字节）
 	evictionPolicy string // 淘汰策略
@@ -100,17 +103,7 @@ func DefaultDatabaseConfig() *DatabaseConfig {
 
 // NewDatabase 创建新数据库（使用默认配置，纯内存）
 func NewDatabase(id int) *Database {
-	cfg := config.DefaultConfig()
-	db := &Database{
-		id:             id,
-		config:         DefaultDatabaseConfig(),
-		maxMemory:      cfg.MaxMemory,
-		evictionPolicy: cfg.MaxMemoryPolicy,
-	}
-	if strings.Contains(db.evictionPolicy, "lru") {
-		db.keyHeat = NewKeyTopK(1024)
-	}
-	return db
+	return newResidentDatabase(id, DefaultDatabaseConfig())
 }
 
 // NewDatabaseWithConfig 使用配置创建数据库
@@ -135,14 +128,12 @@ func NewDatabaseWithConfig(id int, dbConfig *DatabaseConfig) (*Database, error) 
 func newResidentDatabase(id int, cfg *DatabaseConfig) *Database {
 	defaults := config.DefaultConfig()
 	db := &Database{id: id, config: cfg, maxMemory: defaults.MaxMemory, evictionPolicy: defaults.MaxMemoryPolicy}
+	db.gate.order = nextExecutionGateID.Add(1)
 	if cfg.MaxMemory > 0 {
 		db.maxMemory = cfg.MaxMemory
 	}
 	if cfg.MaxMemoryPolicy != "" {
 		db.evictionPolicy = cfg.MaxMemoryPolicy
-	}
-	if strings.Contains(db.evictionPolicy, "lru") {
-		db.keyHeat = NewKeyTopK(1024)
 	}
 	return db
 }
@@ -192,10 +183,11 @@ func (db *Database) stopExpireCleanerLocked() {
 }
 
 func (db *Database) expireSample(nowMs int64, samples int) (scanned int, expired int) {
-	if !executionGate.TryRLock() {
+	gate := db.executionGate()
+	if !gate.TryRLock() {
 		return
 	}
-	defer UnlockSharedExecution()
+	defer gate.RUnlock()
 	// Expiration is best effort. A queued RWMutex writer would stop new hot
 	// readers while an unrelated durable write holds the lifecycle read lock.
 	if !db.operationMu.TryLock() {
@@ -239,7 +231,7 @@ func (db *Database) expireSample(nowMs int64, samples int) (scanned int, expired
 func getShardIndex(key string) int {
 	h := fnv.New32a()
 	h.Write(stringToBytesRO(key))
-	return int(h.Sum32()) % ShardCount
+	return int(h.Sum32() % ShardCount)
 }
 
 // getShard 获取 key 对应的 shard
@@ -272,6 +264,14 @@ func (db *Database) recordPersistenceError(err error) {
 		return
 	}
 	db.persistenceLastError.Store(err.Error())
+}
+
+// checkMemoryLimit attempts eviction before a write and reports the used memory if it fails.
+func (db *Database) checkMemoryLimit() error {
+	if db.evictIfNeeded() {
+		return nil
+	}
+	return fmt.Errorf("OOM command not allowed when used memory (%d) > 'maxmemory' (%d)", atomic.LoadInt64(&db.usedMemory), db.maxMemory)
 }
 
 // evictIfNeeded 检查内存是否超限并尝试淘汰
@@ -370,77 +370,20 @@ func (db *Database) evictOneKey() bool {
 	return false
 }
 
-// Get 获取键值
-func (db *Database) getLocked(key string) (*datastruct.DataValue, bool) {
-	value, exists := db.getLiveValue(key)
-	if exists && db.keyHeat != nil {
-		db.keyHeat.Add(key)
+// storeOwnedValue installs a private value inside a mutation. A caller
+// accepting external data must copy it first, as Set does.
+func (db *Database) storeOwnedValue(key string, value *datastruct.DataValue) error {
+	if err := db.checkMemoryLimit(); err != nil {
+		return err
 	}
-	return value, exists
-}
-
-func (db *Database) getBytesLocked(key []byte) (*datastruct.DataValue, bool) {
-	return db.getLocked(bytesToString(key))
-}
-
-// Set 设置键值
-func (db *Database) setLocked(key string, value *datastruct.DataValue) error {
-	if value == nil || value.Value == nil {
-		return fmt.Errorf("value is required")
+	sh := db.getShard(key)
+	sh.lock.Lock()
+	if sh.data == nil {
+		sh.data = make(map[string]*datastruct.DataValue)
 	}
-	value = db.cloneValue(value)
-	if value == nil {
-		return fmt.Errorf("unable to copy value")
-	}
-	// 检查内存并尝试淘汰
-	if !db.evictIfNeeded() {
-		return fmt.Errorf("OOM command not allowed when used memory (%d) > 'maxmemory' (%d)", db.usedMemory, db.maxMemory)
-	}
-
-	newKey := false
-	shard := db.getShard(key)
-	shard.lock.Lock()
-	if shard.data == nil {
-		shard.data = make(map[string]*datastruct.DataValue)
-	}
-	old, exists := shard.data[key]
-	newKey = !exists
-	key = strings.Clone(key)
-	shard.data[key] = value
-	shard.lock.Unlock()
-
-	if db.hasPersistence() {
-		dataBytes, err := value.Serialize()
-		if err != nil {
-			db.recordPersistenceError(err)
-			return err
-		} else {
-			if err := db.persistencePut(key, dataBytes); err != nil {
-				return err
-			}
-		}
-	}
-
-	// 更新内存统计
-	var oldSize int64
-	if old != nil {
-		oldSize = old.ApproximateSize()
-	}
-	var newSize int64
-	if value != nil {
-		newSize = value.ApproximateSize()
-	}
-	memDelta := newSize - oldSize
-	if newKey {
-		memDelta += int64(len(key))
-	}
-	db.updateMemoryUsage(memDelta)
-	db.BumpKeyVersions(key)
-	return nil
-}
-
-func (db *Database) setBytesLocked(key []byte, value *datastruct.DataValue) error {
-	return db.setLocked(bytesToString(key), value)
+	sh.data[strings.Clone(key)] = value
+	sh.lock.Unlock()
+	return db.recordChange(key, value)
 }
 
 func (db *Database) deleteWithErrorLocked(key string) (bool, error) {
@@ -469,10 +412,6 @@ func (db *Database) deleteLocked(key string) bool {
 	return ok
 }
 
-func (db *Database) deleteBytesLocked(key []byte) bool {
-	return db.deleteLocked(bytesToString(key))
-}
-
 // Exists 检查键是否存在
 func (db *Database) existsLocked(key string) bool {
 	_, exists := db.getLiveValue(key)
@@ -498,7 +437,12 @@ func (db *Database) keysLocked() []string {
 }
 
 // Size 返回数据库大小
-func (db *Database) sizeLocked() int {
+func (db *Database) Size() int {
+	if db.lockOpen() != nil {
+		return 0
+	}
+	defer db.operationMu.Unlock()
+
 	count := 0
 	for i := 0; i < ShardCount; i++ {
 		shard := &db.shards[i]
@@ -531,9 +475,6 @@ func (db *Database) Clear() error {
 		shard.lock.Unlock()
 	}
 	atomic.StoreInt64(&db.usedMemory, 0)
-	if db.keyHeat != nil {
-		db.keyHeat.Clear()
-	}
 	db.ResetVersionState()
 
 	return nil
@@ -566,6 +507,8 @@ func (db *Database) closeLocked() error {
 	}
 	return nil
 }
+
+func (db *Database) ID() int { return db.id }
 
 // GetStats 获取数据库统计信息
 func (db *Database) GetStats() map[string]interface{} {
@@ -612,12 +555,12 @@ func (db *Database) GetStats() map[string]interface{} {
 }
 
 func (db *Database) Get(key string) (result0 *datastruct.DataValue, result1 bool) {
-	parallel := db.beginKeyOperation(key, false)
-	defer db.endKeyOperation(key, false, parallel)
+	stripe := db.beginKeyRead(key)
+	defer db.endKeyOperation(stripe, false)
 	if db.closed {
 		return
 	}
-	result0, result1 = db.getLocked(key)
+	result0, result1 = db.getLiveValue(key)
 	if result1 {
 		result0 = db.cloneValue(result0)
 		result1 = result0 != nil
@@ -625,127 +568,58 @@ func (db *Database) Get(key string) (result0 *datastruct.DataValue, result1 bool
 	return
 }
 
-func (db *Database) GetBytes(key []byte) (result0 *datastruct.DataValue, result1 bool) {
-	parallel := db.beginKeyOperation(bytesToString(key), false)
-	defer db.endKeyOperation(bytesToString(key), false, parallel)
-	if db.closed {
-		return
-	}
-	result0, result1 = db.getBytesLocked(key)
-	if result1 {
-		result0 = db.cloneValue(result0)
-		result1 = result0 != nil
-	}
-	return
+func (db *Database) GetBytes(key []byte) (*datastruct.DataValue, bool) {
+	return db.Get(bytesToString(key))
 }
 
 func (db *Database) Set(key string, value *datastruct.DataValue) (err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
+	if err = db.lockMutation(); err != nil {
 		return
 	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.setLocked(key, value)
+	defer db.unlockMutation(&err)
+	if value == nil || value.Value == nil {
+		return fmt.Errorf("value is required")
+	}
+	value = db.cloneValue(value)
+	if value == nil {
+		return fmt.Errorf("unable to copy value")
+	}
+	return db.storeOwnedValue(key, value)
 }
 
-func (db *Database) SetBytes(key []byte, value *datastruct.DataValue) (err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.setBytesLocked(key, value)
+func (db *Database) SetBytes(key []byte, value *datastruct.DataValue) error {
+	return db.Set(bytesToString(key), value)
 }
 
 func (db *Database) DeleteWithError(key string) (result0 bool, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
+	if err = db.lockMutation(); err != nil {
 		return
 	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
+	defer db.unlockMutation(&err)
 	return db.deleteWithErrorLocked(key)
 }
 
-func (db *Database) Delete(key string) (result0 bool) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		if commitErr := db.finishMutation(nil); commitErr != nil {
-			var zero0 bool
-			result0 = zero0
-		}
-	}()
-
-	return db.deleteLocked(key)
+func (db *Database) Delete(key string) bool {
+	deleted, err := db.DeleteWithError(key)
+	return err == nil && deleted
 }
 
-func (db *Database) DeleteBytes(key []byte) (result0 bool) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		if commitErr := db.finishMutation(nil); commitErr != nil {
-			var zero0 bool
-			result0 = zero0
-		}
-	}()
-
-	return db.deleteBytesLocked(key)
+func (db *Database) DeleteBytes(key []byte) bool {
+	return db.Delete(bytesToString(key))
 }
 
 func (db *Database) Exists(key string) (result0 bool) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
+	if db.lockOpen() != nil {
 		return
 	}
+	defer db.operationMu.Unlock()
 	return db.existsLocked(key)
 }
 
 func (db *Database) Keys() (result0 []string) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
+	if db.lockOpen() != nil {
 		return
 	}
+	defer db.operationMu.Unlock()
 	return db.keysLocked()
-}
-
-func (db *Database) Size() (result0 int) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		return
-	}
-	return db.sizeLocked()
 }

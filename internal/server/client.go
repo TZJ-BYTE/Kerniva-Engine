@@ -46,7 +46,7 @@ func makeClientResponse(ctx *ConnectionContext, args [][]byte) *protocol.Respons
 		if len(args) != 1 {
 			break
 		}
-		return protocol.MakeBulkString(fmt.Sprintf("id=%d name=%s db=%v lib-name=%s lib-ver=%s", ctx.ClientID, ctx.ClientName, ctx.DB.GetStats()["db_id"], ctx.LibraryName, ctx.LibraryVersion))
+		return protocol.MakeBulkString(fmt.Sprintf("id=%d name=%s db=%v lib-name=%s lib-ver=%s", ctx.ClientID, ctx.ClientName, ctx.DB.ID(), ctx.LibraryName, ctx.LibraryVersion))
 	case "SETINFO":
 		resp := (&command.ClientCommand{}).Execute(ctx.DB, args)
 		if resp.Type == protocol.Error {

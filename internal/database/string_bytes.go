@@ -1,91 +1,47 @@
 package database
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"math/bits"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
 	"github.com/TZJ-BYTE/Kerniva/internal/writetrace"
 )
 
-func (db *Database) setStringBytesLocked(key, value []byte) error {
-	if !db.evictIfNeeded() {
-		return fmt.Errorf("OOM command not allowed when used memory (%d) > 'maxmemory' (%d)", atomic.LoadInt64(&db.usedMemory), db.maxMemory)
-	}
-
-	k := bytesToString(key)
-	shard := db.getShard(k)
-
-	var memDelta int64
-
-	shard.lock.Lock()
-	if shard.data == nil {
-		shard.data = make(map[string]*datastruct.DataValue)
-	}
-
-	dv, exists := shard.data[k]
-	if exists && dv != nil && !dv.IsExpired() {
-		oldSize := dv.ApproximateSize()
-		dv.ExpireTime = 0
-		switch vv := dv.Value.(type) {
-		case *datastruct.BytesString:
-			if cap(vv.Data) >= len(value) {
-				vv.Data = vv.Data[:len(value)]
-			} else {
-				vv.Data = make([]byte, len(value))
-			}
-			copy(vv.Data, value)
-		case *datastruct.String:
-			b := make([]byte, len(value))
-			copy(b, value)
-			dv.Value = &datastruct.BytesString{Data: b}
-		default:
-			b := make([]byte, len(value))
-			copy(b, value)
-			dv.Value = &datastruct.BytesString{Data: b}
+// putString copies caller-owned bytes while the shard is write-locked.
+// The caller owns admission, accounting, persistence and notification.
+func (sh *shard) putString(key string, dv *datastruct.DataValue, data []byte, deadline, now int64) *datastruct.DataValue {
+	if dv == nil {
+		if sh.data == nil {
+			sh.data = make(map[string]*datastruct.DataValue)
 		}
-		dv.LastAccessedAt = time.Now().UnixMilli()
-		memDelta = dv.ApproximateSize() - oldSize
-	} else {
-		k = strings.Clone(k)
-		b := make([]byte, len(value))
-		copy(b, value)
-		dv = &datastruct.DataValue{
-			Value:          &datastruct.BytesString{Data: b},
-			ExpireTime:     0,
-			LastAccessedAt: time.Now().UnixMilli(),
-		}
-		shard.data[k] = dv
-		memDelta = int64(len(k)) + dv.ApproximateSize()
+		dv = &datastruct.DataValue{}
+		sh.data[strings.Clone(key)] = dv
 	}
-	shard.lock.Unlock()
-
-	if memDelta != 0 {
-		db.updateMemoryUsage(memDelta)
-	}
-
-	if db.hasPersistence() {
-		dataBytes, err := dv.Serialize()
-		if err != nil {
-			db.recordPersistenceError(err)
-			return err
-		} else {
-			if err := db.persistencePut(k, dataBytes); err != nil {
-				return err
-			}
-		}
-	}
-
-	db.BumpKeyVersions(k)
-	return nil
+	replaceStringBytes(dv, data)
+	dv.ExpireTime = deadline
+	dv.LastAccessedAt = now
+	return dv
 }
 
-func (db *Database) setStringBytesWithOptionsLocked(key, value []byte, ttlMs int64, keepTTL bool, nx bool, xx bool) (bool, error) {
+func replaceStringBytes(dv *datastruct.DataValue, data []byte) {
+	if b, ok := dv.Value.(*datastruct.BytesString); ok {
+		b.Data = append(b.Data[:0], data...)
+	} else {
+		dv.Value = &datastruct.BytesString{Data: append([]byte(nil), data...)}
+	}
+}
+
+func (db *Database) SetStringBytesWithOptions(key, value []byte, ttlMs int64, keepTTL bool, nx bool, xx bool) (_ bool, err error) {
+	if err = db.lockMutation(); err != nil {
+		return
+	}
+	defer db.unlockMutation(&err)
 	return db.setStringBytesWithExpiryOptionsLocked(key, value, ttlMs, 0, keepTTL, nx, xx)
 }
 
@@ -99,225 +55,133 @@ func (db *Database) setStringBytesWithExpiryOptionsLocked(key, value []byte, ttl
 	if ttlMs != 0 && expireAtMs != 0 {
 		return false, fmt.Errorf("ERR syntax error")
 	}
-	if !db.evictIfNeeded() {
-		return false, fmt.Errorf("OOM command not allowed when used memory (%d) > 'maxmemory' (%d)", atomic.LoadInt64(&db.usedMemory), db.maxMemory)
+	if err := db.checkMemoryLimit(); err != nil {
+		return false, err
 	}
 
 	k := bytesToString(key)
 	db.getLiveValue(k)
 	shard := db.getShard(k)
 	nowMs := time.Now().UnixMilli()
-
-	var memDelta int64
-	var stableKey string
-	var dv *datastruct.DataValue
+	expireAt := expireAtMs
+	if ttlMs > 0 {
+		var err error
+		expireAt, err = relativeExpiry(nowMs, ttlMs)
+		if err != nil {
+			return false, err
+		}
+	}
 
 	shard.lock.Lock()
-	if shard.data == nil {
-		shard.data = make(map[string]*datastruct.DataValue)
-	}
-
-	cur, exists := shard.data[k]
-	if exists && cur != nil && cur.IsExpired() {
+	cur := shard.data[k]
+	if cur != nil && cur.IsExpired() {
 		delete(shard.data, k)
-		memDelta -= int64(len(k)) + cur.ApproximateSize()
 		cur = nil
-		exists = false
 	}
-
-	if nx && exists {
+	if nx && cur != nil || xx && cur == nil {
 		shard.lock.Unlock()
-		if memDelta != 0 {
-			db.updateMemoryUsage(memDelta)
-		}
 		return false, nil
 	}
-	if xx && !exists {
-		shard.lock.Unlock()
-		if memDelta != 0 {
-			db.updateMemoryUsage(memDelta)
-		}
-		return false, nil
-	}
-
-	expireAt := int64(0)
-	if keepTTL && exists && cur != nil {
+	if keepTTL && cur != nil {
 		expireAt = cur.ExpireTime
-	} else if expireAtMs != 0 {
-		expireAt = expireAtMs
-	} else if ttlMs > 0 {
-		expireAt = nowMs + ttlMs
 	}
-
-	b := make([]byte, len(value))
-	copy(b, value)
-
-	if exists && cur != nil && (cur.ExpireTime == 0 || nowMs <= cur.ExpireTime) {
-		oldSize := cur.ApproximateSize()
-		cur.Value = &datastruct.BytesString{Data: b}
-		cur.ExpireTime = expireAt
-		cur.LastAccessedAt = nowMs
-		memDelta += cur.ApproximateSize() - oldSize
-		stableKey = k
-		dv = cur
-	} else {
-		stableKey = strings.Clone(k)
-		dv = &datastruct.DataValue{
-			Value:          &datastruct.BytesString{Data: b},
-			ExpireTime:     expireAt,
-			LastAccessedAt: nowMs,
-		}
-		shard.data[stableKey] = dv
-		memDelta += int64(len(stableKey)) + dv.ApproximateSize()
-	}
+	dv := shard.putString(k, cur, value, expireAt, nowMs)
 	shard.lock.Unlock()
+	return true, db.recordChange(k, dv)
+}
 
-	if memDelta != 0 {
-		db.updateMemoryUsage(memDelta)
+// checkedInteger handles subtraction directly: -MinInt64 cannot be represented.
+func checkedInteger(current, delta int64, subtract bool) (int64, bool) {
+	if subtract {
+		if delta > 0 && current < math.MinInt64+delta || delta < 0 && current > math.MaxInt64+delta {
+			return 0, false
+		}
+		return current - delta, true
 	}
+	if delta > 0 && current > math.MaxInt64-delta || delta < 0 && current < math.MinInt64-delta {
+		return 0, false
+	}
+	return current + delta, true
+}
 
-	if db.hasPersistence() {
-		dataBytes, err := dv.Serialize()
+// updateNumber validates and formats before overwriting any bytes. The
+// formatter can run twice if growth needs eviction or transaction rollback.
+func (db *Database) updateNumber(key []byte, format func(string, bool) (string, error)) (err error) {
+	if err = db.lockOpen(); err != nil {
+		return err
+	}
+	defer db.operationMu.Unlock()
+	k := bytesToString(key)
+	if db.tryUpdateResident(k, func(dv *datastruct.DataValue, room int64) (int64, bool) {
+		data, _, err := stringBytesView(dv)
 		if err != nil {
-			db.recordPersistenceError(err)
-			return true, err
+			return 0, false
 		}
-		if err := db.persistencePut(stableKey, dataBytes); err != nil {
-			return true, err
+		next, err := format(bytesToString(data), true)
+		delta := int64(len(next)) - int64(len(data))
+		if err != nil || delta > room {
+			return 0, false
 		}
+		replaceStringBytes(dv, stringToBytesRO(next))
+		return delta, true
+	}) {
+		return nil
 	}
 
-	db.BumpKeyVersions(stableKey)
-	return true, nil
-}
-
-func (db *Database) incrStringBytesLocked(key []byte) (int64, error) {
-	return db.incrByStringBytes(key, 1)
-}
-
-func (db *Database) incrByStringBytesLocked(key []byte, delta int64) (int64, error) {
-	return db.incrByStringBytes(key, delta)
-}
-
-func (db *Database) decrStringBytesLocked(key []byte) (int64, error) {
-	return db.incrByStringBytes(key, -1)
-}
-
-func (db *Database) decrByStringBytesLocked(key []byte, delta int64) (int64, error) {
-	return db.changeStringInteger(key, delta, true)
-}
-
-func (db *Database) incrByStringBytes(key []byte, delta int64) (int64, error) {
-	return db.changeStringInteger(key, delta, false)
+	db.beginMutation()
+	defer func() { err = db.finishMutation(err) }()
+	if err := db.checkMemoryLimit(); err != nil {
+		return err
+	}
+	data, found, err := db.borrowStringBytes(key)
+	if err != nil {
+		return err
+	}
+	next, err := format(bytesToString(data), found)
+	if err != nil {
+		return err
+	}
+	sh := db.getShard(k)
+	sh.lock.Lock()
+	dv := sh.data[k]
+	var deadline int64
+	if dv != nil {
+		deadline = dv.ExpireTime
+	}
+	dv = sh.putString(k, dv, stringToBytesRO(next), deadline, time.Now().UnixMilli())
+	sh.lock.Unlock()
+	return db.recordChange(k, dv)
 }
 
 func (db *Database) changeStringInteger(key []byte, delta int64, subtract bool) (int64, error) {
-	if !db.evictIfNeeded() {
-		return 0, fmt.Errorf("OOM command not allowed when used memory (%d) > 'maxmemory' (%d)", atomic.LoadInt64(&db.usedMemory), db.maxMemory)
-	}
-
-	k := bytesToString(key)
-	db.getLiveValue(k)
-	shard := db.getShard(k)
-
 	var out int64
-	var memDelta int64
-	var dv *datastruct.DataValue
-
-	shard.lock.Lock()
-	if shard.data == nil {
-		shard.data = make(map[string]*datastruct.DataValue)
-	}
-
-	cur, exists := shard.data[k]
-	if !exists || cur == nil || cur.IsExpired() {
-		k = strings.Clone(k)
-		out = delta
-		if subtract {
-			if delta == math.MinInt64 {
-				shard.lock.Unlock()
-				return 0, fmt.Errorf("ERR increment or decrement would overflow")
+	err := db.updateNumber(key, func(data string, exists bool) (string, error) {
+		var current int64
+		if exists {
+			n, err := strconv.ParseInt(data, 10, 64)
+			if err != nil {
+				return "", fmt.Errorf("ERR value is not an integer or out of range")
 			}
-			out = -delta
+			current = n
 		}
-		b := make([]byte, 0, 32)
-		b = strconv.AppendInt(b, out, 10)
-		dv = &datastruct.DataValue{
-			Value:          &datastruct.BytesString{Data: b},
-			ExpireTime:     0,
-			LastAccessedAt: time.Now().UnixMilli(),
+		var ok bool
+		out, ok = checkedInteger(current, delta, subtract)
+		if !ok {
+			return "", fmt.Errorf("ERR increment or decrement would overflow")
 		}
-		shard.data[k] = dv
-		memDelta = int64(len(k)) + dv.ApproximateSize()
-	} else {
-		dv = cur
-		oldSize := dv.ApproximateSize()
-		var s string
-		switch vv := dv.Value.(type) {
-		case *datastruct.BytesString:
-			s = bytesToString(vv.Data)
-		case *datastruct.String:
-			s = vv.Data
-		default:
-			shard.lock.Unlock()
-			return 0, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
-		}
-
-		current, err := strconv.ParseInt(s, 10, 64)
-		if err != nil {
-			shard.lock.Unlock()
-			return 0, fmt.Errorf("ERR value is not an integer or out of range")
-		}
-
-		if subtract {
-			if (delta > 0 && current < math.MinInt64+delta) || (delta < 0 && current > math.MaxInt64+delta) {
-				shard.lock.Unlock()
-				return 0, fmt.Errorf("ERR increment or decrement would overflow")
-			}
-			out = current - delta
-		} else {
-			if (delta > 0 && current > math.MaxInt64-delta) || (delta < 0 && current < math.MinInt64-delta) {
-				shard.lock.Unlock()
-				return 0, fmt.Errorf("ERR increment or decrement would overflow")
-			}
-			out = current + delta
-		}
-		switch vv := dv.Value.(type) {
-		case *datastruct.BytesString:
-			vv.Data = strconv.AppendInt(vv.Data[:0], out, 10)
-		case *datastruct.String:
-			b := make([]byte, 0, 32)
-			b = strconv.AppendInt(b, out, 10)
-			dv.Value = &datastruct.BytesString{Data: b}
-		}
-		dv.LastAccessedAt = time.Now().UnixMilli()
-		memDelta = dv.ApproximateSize() - oldSize
-	}
-	shard.lock.Unlock()
-
-	if memDelta != 0 {
-		db.updateMemoryUsage(memDelta)
-	}
-
-	if db.hasPersistence() {
-		dataBytes, err := dv.Serialize()
-		if err != nil {
-			db.recordPersistenceError(err)
-			return 0, err
-		} else {
-			if err := db.persistencePut(k, dataBytes); err != nil {
-				return 0, err
-			}
-		}
-	}
-
-	db.BumpKeyVersions(k)
-	return out, nil
+		return strconv.FormatInt(out, 10), nil
+	})
+	return out, err
 }
 
-func (db *Database) appendStringBytesLocked(key, suffix []byte) (int64, error) {
-	if !db.evictIfNeeded() {
-		return 0, fmt.Errorf("OOM command not allowed when used memory (%d) > 'maxmemory' (%d)", atomic.LoadInt64(&db.usedMemory), db.maxMemory)
+func (db *Database) AppendStringBytes(key, suffix []byte) (_ int64, err error) {
+	if err = db.lockMutation(); err != nil {
+		return
+	}
+	defer db.unlockMutation(&err)
+
+	if err := db.checkMemoryLimit(); err != nil {
+		return 0, err
 	}
 
 	k := bytesToString(key)
@@ -326,8 +190,6 @@ func (db *Database) appendStringBytesLocked(key, suffix []byte) (int64, error) {
 	shard := db.getShard(k)
 	nowMs := time.Now().UnixMilli()
 
-	var memDelta int64
-	var stableKey string
 	var dv *datastruct.DataValue
 
 	shard.lock.Lock()
@@ -337,7 +199,6 @@ func (db *Database) appendStringBytesLocked(key, suffix []byte) (int64, error) {
 
 	cur, exists := shard.data[k]
 	if exists && cur != nil && !cur.IsExpired() {
-		oldSize := cur.ApproximateSize()
 		switch vv := cur.Value.(type) {
 		case *datastruct.BytesString:
 			vv.Data = append(vv.Data, suffix...)
@@ -348,14 +209,11 @@ func (db *Database) appendStringBytesLocked(key, suffix []byte) (int64, error) {
 			cur.Value = &datastruct.BytesString{Data: b}
 		default:
 			shard.lock.Unlock()
-			return 0, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
+			return 0, errWrongType
 		}
 		cur.LastAccessedAt = nowMs
-		memDelta = cur.ApproximateSize() - oldSize
-		stableKey = k
 		dv = cur
 	} else {
-		stableKey = strings.Clone(k)
 		b := make([]byte, len(suffix))
 		copy(b, suffix)
 		dv = &datastruct.DataValue{
@@ -363,126 +221,53 @@ func (db *Database) appendStringBytesLocked(key, suffix []byte) (int64, error) {
 			ExpireTime:     0,
 			LastAccessedAt: nowMs,
 		}
-		shard.data[stableKey] = dv
-		memDelta = int64(len(stableKey)) + dv.ApproximateSize()
+		shard.data[strings.Clone(k)] = dv
 	}
 	shard.lock.Unlock()
 
-	if memDelta != 0 {
-		db.updateMemoryUsage(memDelta)
-	}
-
-	if db.hasPersistence() {
-		dataBytes, err := dv.Serialize()
-		if err != nil {
-			db.recordPersistenceError(err)
-			return 0, err
-		} else {
-			if err := db.persistencePut(stableKey, dataBytes); err != nil {
-				return 0, err
-			}
-		}
-	}
-
-	switch vv := dv.Value.(type) {
-	case *datastruct.BytesString:
-		db.BumpKeyVersions(stableKey)
-		return int64(len(vv.Data)), nil
-	case *datastruct.String:
-		db.BumpKeyVersions(stableKey)
-		return int64(len(vv.Data)), nil
-	default:
-		return 0, nil
-	}
-}
-
-func (db *Database) strLenLocked(key []byte) (int64, error) {
-	b, ok, err := db.getStringBytesCopyLocked(key)
-	if err != nil {
+	if err := db.recordChange(k, dv); err != nil {
 		return 0, err
 	}
-	if !ok {
-		return 0, nil
-	}
-	return int64(len(b)), nil
+	return int64(len(dv.Value.(*datastruct.BytesString).Data)), nil
 }
 
-func (db *Database) incrByFloatStringBytesLocked(key []byte, delta float64) (string, error) {
-	if !db.evictIfNeeded() {
-		return "", fmt.Errorf("OOM command not allowed when used memory (%d) > 'maxmemory' (%d)", atomic.LoadInt64(&db.usedMemory), db.maxMemory)
+func (db *Database) StrLen(key []byte) (int64, error) {
+	if err := db.lockOpen(); err != nil {
+		return 0, err
 	}
+	defer db.operationMu.Unlock()
 
-	k := bytesToString(key)
-	db.getLiveValue(k)
-	shard := db.getShard(k)
-
-	var out float64
-	var memDelta int64
-	var dv *datastruct.DataValue
-
-	shard.lock.Lock()
-	if shard.data == nil {
-		shard.data = make(map[string]*datastruct.DataValue)
-	}
-
-	cur, exists := shard.data[k]
-	if !exists || cur == nil || cur.IsExpired() {
-		k = strings.Clone(k)
-		out = delta
-		b := []byte(strconv.FormatFloat(out, 'f', -1, 64))
-		dv = &datastruct.DataValue{
-			Value:          &datastruct.BytesString{Data: b},
-			ExpireTime:     0,
-			LastAccessedAt: time.Now().UnixMilli(),
-		}
-		shard.data[k] = dv
-		memDelta = int64(len(k)) + dv.ApproximateSize()
-	} else {
-		dv = cur
-		oldSize := dv.ApproximateSize()
-		var s string
-		switch vv := dv.Value.(type) {
-		case *datastruct.BytesString:
-			s = bytesToString(vv.Data)
-		case *datastruct.String:
-			s = vv.Data
-		default:
-			shard.lock.Unlock()
-			return "", fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
-		}
-
-		current, err := strconv.ParseFloat(s, 64)
-		if err != nil {
-			shard.lock.Unlock()
-			return "", fmt.Errorf("ERR value is not a valid float")
-		}
-		out = current + delta
-		b := []byte(strconv.FormatFloat(out, 'f', -1, 64))
-		dv.Value = &datastruct.BytesString{Data: b}
-		dv.LastAccessedAt = time.Now().UnixMilli()
-		memDelta = dv.ApproximateSize() - oldSize
-	}
-	shard.lock.Unlock()
-
-	if memDelta != 0 {
-		db.updateMemoryUsage(memDelta)
-	}
-	if db.hasPersistence() {
-		dataBytes, err := dv.Serialize()
-		if err != nil {
-			db.recordPersistenceError(err)
-			return "", err
-		} else if err := db.persistencePut(k, dataBytes); err != nil {
-			return "", err
-		}
-	}
-
-	db.BumpKeyVersions(k)
-	return strconv.FormatFloat(out, 'f', -1, 64), nil
+	b, _, err := db.borrowStringBytes(key)
+	return int64(len(b)), err
 }
 
-func (db *Database) getRangeStringBytesLocked(key []byte, start, end int) (string, error) {
-	b, ok, err := db.getStringBytesCopyLocked(key)
+func (db *Database) IncrByFloatStringBytes(key []byte, delta float64) (string, error) {
+	var out string
+	err := db.updateNumber(key, func(data string, exists bool) (string, error) {
+		sum := delta
+		if exists {
+			current, err := strconv.ParseFloat(data, 64)
+			if err != nil {
+				return "", fmt.Errorf("ERR value is not a valid float")
+			}
+			sum = current + delta
+		}
+		if math.IsNaN(sum) || math.IsInf(sum, 0) {
+			return "", fmt.Errorf("ERR increment would produce NaN or Infinity")
+		}
+		out = strconv.FormatFloat(sum, 'f', -1, 64)
+		return out, nil
+	})
+	return out, err
+}
+
+func (db *Database) GetRangeStringBytes(key []byte, start, end int) (string, error) {
+	if err := db.lockOpen(); err != nil {
+		return "", err
+	}
+	defer db.operationMu.Unlock()
+
+	b, ok, err := db.borrowStringBytes(key)
 	if err != nil {
 		return "", err
 	}
@@ -490,117 +275,50 @@ func (db *Database) getRangeStringBytesLocked(key []byte, start, end int) (strin
 		return "", nil
 	}
 	length := len(b)
-	lo, hi, ok := normalizeRange(length, start, end)
+	lo, hi, ok := datastruct.NormalizeRange(length, start, end)
 	if !ok {
 		return "", nil
 	}
 	return string(b[lo : hi+1]), nil
 }
 
-func (db *Database) setRangeStringBytesLocked(key []byte, offset int, value []byte) (int64, error) {
+func (db *Database) SetRangeStringBytes(key []byte, offset int, value []byte) (_ int64, err error) {
+	if err = db.lockMutation(); err != nil {
+		return
+	}
+	defer db.unlockMutation(&err)
+
 	if offset < 0 {
 		return 0, fmt.Errorf("ERR offset is out of range")
 	}
 	if len(value) == 0 {
-		b, ok, err := db.getStringBytesCopyLocked(key)
-		if err != nil {
-			return 0, err
-		}
-		if !ok {
-			return 0, nil
-		}
-		return int64(len(b)), nil
+		b, _, err := db.borrowStringBytes(key)
+		return int64(len(b)), err
 	}
-	if !db.evictIfNeeded() {
-		return 0, fmt.Errorf("OOM command not allowed when used memory (%d) > 'maxmemory' (%d)", atomic.LoadInt64(&db.usedMemory), db.maxMemory)
-	}
-
-	k := bytesToString(key)
-	db.getLiveValue(k)
-	shard := db.getShard(k)
-	nowMs := time.Now().UnixMilli()
-
-	var memDelta int64
-	var stableKey string
-	var dv *datastruct.DataValue
-	var outLen int64
-
-	shard.lock.Lock()
-	if shard.data == nil {
-		shard.data = make(map[string]*datastruct.DataValue)
-	}
-
-	cur, exists := shard.data[k]
-	if exists && cur != nil && !cur.IsExpired() {
-		oldSize := cur.ApproximateSize()
-		var data []byte
-		switch vv := cur.Value.(type) {
-		case *datastruct.BytesString:
-			data = append([]byte(nil), vv.Data...)
-		case *datastruct.String:
-			data = []byte(vv.Data)
-		default:
-			shard.lock.Unlock()
-			return 0, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
-		}
-		newLen := offset + len(value)
-		if newLen > len(data) {
-			expanded := make([]byte, newLen)
-			copy(expanded, data)
-			data = expanded
-		}
+	length, err := db.editStringBytesLocked(key, uint64(offset)+uint64(len(value)), func(data []byte) {
 		copy(data[offset:], value)
-		cur.Value = &datastruct.BytesString{Data: data}
-		cur.LastAccessedAt = nowMs
-		memDelta = cur.ApproximateSize() - oldSize
-		stableKey = k
-		dv = cur
-		outLen = int64(len(data))
-	} else {
-		stableKey = strings.Clone(k)
-		data := make([]byte, offset+len(value))
-		copy(data[offset:], value)
-		dv = &datastruct.DataValue{
-			Value:          &datastruct.BytesString{Data: data},
-			ExpireTime:     0,
-			LastAccessedAt: nowMs,
-		}
-		shard.data[stableKey] = dv
-		memDelta = int64(len(stableKey)) + dv.ApproximateSize()
-		outLen = int64(len(data))
-	}
-	shard.lock.Unlock()
-
-	if memDelta != 0 {
-		db.updateMemoryUsage(memDelta)
-	}
-	if db.hasPersistence() {
-		dataBytes, err := dv.Serialize()
-		if err != nil {
-			db.recordPersistenceError(err)
-			return 0, err
-		} else if err := db.persistencePut(stableKey, dataBytes); err != nil {
-			return 0, err
-		}
-	}
-
-	db.BumpKeyVersions(stableKey)
-	return outLen, nil
+	})
+	return int64(length), err
 }
 
-func (db *Database) getBitStringBytesLocked(key []byte, offset int64) (int64, error) {
+func (db *Database) GetBitStringBytes(key []byte, offset int64) (int64, error) {
+	if err := db.lockOpen(); err != nil {
+		return 0, err
+	}
+	defer db.operationMu.Unlock()
+
 	if offset < 0 {
 		return 0, fmt.Errorf("ERR bit offset is not an integer or out of range")
 	}
-	b, ok, err := db.getStringBytesCopyLocked(key)
+	b, ok, err := db.borrowStringBytes(key)
 	if err != nil {
 		return 0, err
 	}
 	if !ok {
 		return 0, nil
 	}
-	byteIndex := int(offset / 8)
-	if byteIndex >= len(b) {
+	byteIndex := offset / 8
+	if byteIndex >= int64(len(b)) {
 		return 0, nil
 	}
 	bitIndex := 7 - uint(offset%8)
@@ -610,52 +328,22 @@ func (db *Database) getBitStringBytesLocked(key []byte, offset int64) (int64, er
 	return 0, nil
 }
 
-func (db *Database) setBitStringBytesLocked(key []byte, offset int64, bit int) (int64, error) {
+func (db *Database) SetBitStringBytes(key []byte, offset int64, bit int) (_ int64, err error) {
+	if err = db.lockMutation(); err != nil {
+		return
+	}
+	defer db.unlockMutation(&err)
+
 	if offset < 0 {
 		return 0, fmt.Errorf("ERR bit offset is not an integer or out of range")
 	}
 	if bit != 0 && bit != 1 {
 		return 0, fmt.Errorf("ERR bit is not an integer or out of range")
 	}
-	if !db.evictIfNeeded() {
-		return 0, fmt.Errorf("OOM command not allowed when used memory (%d) > 'maxmemory' (%d)", atomic.LoadInt64(&db.usedMemory), db.maxMemory)
-	}
-
-	k := bytesToString(key)
-	db.getLiveValue(k)
-	shard := db.getShard(k)
-	nowMs := time.Now().UnixMilli()
-
-	var memDelta int64
-	var stableKey string
-	var dv *datastruct.DataValue
-	var oldBit int64
-
-	shard.lock.Lock()
-	if shard.data == nil {
-		shard.data = make(map[string]*datastruct.DataValue)
-	}
-	cur, exists := shard.data[k]
-	byteIndex := int(offset / 8)
+	byteIndex := offset / 8
 	mask := byte(1 << (7 - uint(offset%8)))
-
-	if exists && cur != nil && !cur.IsExpired() {
-		oldSize := cur.ApproximateSize()
-		var data []byte
-		switch vv := cur.Value.(type) {
-		case *datastruct.BytesString:
-			data = append([]byte(nil), vv.Data...)
-		case *datastruct.String:
-			data = []byte(vv.Data)
-		default:
-			shard.lock.Unlock()
-			return 0, fmt.Errorf("WRONGTYPE Operation against a key holding the wrong kind of value")
-		}
-		if byteIndex >= len(data) {
-			expanded := make([]byte, byteIndex+1)
-			copy(expanded, data)
-			data = expanded
-		}
+	var oldBit int64
+	_, err = db.editStringBytesLocked(key, uint64(byteIndex)+1, func(data []byte) {
 		if data[byteIndex]&mask != 0 {
 			oldBit = 1
 		}
@@ -664,45 +352,81 @@ func (db *Database) setBitStringBytesLocked(key []byte, offset int64, bit int) (
 		} else {
 			data[byteIndex] &^= mask
 		}
-		cur.Value = &datastruct.BytesString{Data: data}
-		cur.LastAccessedAt = nowMs
-		memDelta = cur.ApproximateSize() - oldSize
-		stableKey = k
-		dv = cur
-	} else {
-		stableKey = strings.Clone(k)
-		data := make([]byte, byteIndex+1)
-		if bit == 1 {
-			data[byteIndex] |= mask
-		}
-		dv = &datastruct.DataValue{
-			Value:          &datastruct.BytesString{Data: data},
-			ExpireTime:     0,
-			LastAccessedAt: nowMs,
-		}
-		shard.data[stableKey] = dv
-		memDelta = int64(len(stableKey)) + dv.ApproximateSize()
+	})
+	if err != nil {
+		return 0, err
 	}
-	shard.lock.Unlock()
-
-	if memDelta != 0 {
-		db.updateMemoryUsage(memDelta)
-	}
-	if db.hasPersistence() {
-		dataBytes, err := dv.Serialize()
-		if err != nil {
-			db.recordPersistenceError(err)
-			return 0, err
-		} else if err := db.persistencePut(stableKey, dataBytes); err != nil {
-			return 0, err
-		}
-	}
-	db.BumpKeyVersions(stableKey)
 	return oldBit, nil
 }
 
-func (db *Database) bitCountStringBytesLocked(key []byte, start, end *int) (int64, error) {
-	b, ok, err := db.getStringBytesCopyLocked(key)
+func (db *Database) editStringBytesLocked(key []byte, minLength uint64, edit func([]byte)) (int, error) {
+	if err := db.checkMemoryLimit(); err != nil {
+		return 0, err
+	}
+
+	k := bytesToString(key)
+	db.getLiveValue(k)
+	shard := db.getShard(k)
+	now := time.Now().UnixMilli()
+	shard.lock.Lock()
+	dv := shard.data[k]
+	var oldData []byte
+	var oldString string
+	if dv != nil && !dv.IsExpired() {
+		switch value := dv.Value.(type) {
+		case *datastruct.BytesString:
+			oldData = value.Data
+		case *datastruct.String:
+			oldString = value.Data
+		default:
+			shard.lock.Unlock()
+			return 0, errWrongType
+		}
+	} else {
+		dv = nil
+	}
+
+	if minLength > math.MaxInt {
+		shard.lock.Unlock()
+		return 0, fmt.Errorf("ERR offset is out of range")
+	}
+	length := max(int(minLength), len(oldData), len(oldString))
+	// The edited key alone must fit before reserving a potentially large slice.
+	base := (&datastruct.DataValue{}).ApproximateSize()
+	room := db.maxMemory - int64(len(k))
+	if room < base || int64(length) > room-base {
+		shard.lock.Unlock()
+		return 0, fmt.Errorf("OOM command not allowed when used memory exceeds 'maxmemory'")
+	}
+	data := make([]byte, length)
+	copy(data, oldData)
+	copy(data, oldString)
+	edit(data)
+
+	if dv == nil {
+		if shard.data == nil {
+			shard.data = make(map[string]*datastruct.DataValue)
+		}
+		dv = &datastruct.DataValue{}
+		shard.data[strings.Clone(k)] = dv
+	}
+	dv.Value = &datastruct.BytesString{Data: data}
+	dv.LastAccessedAt = now
+	shard.lock.Unlock()
+
+	if err := db.recordChange(k, dv); err != nil {
+		return 0, err
+	}
+	return length, nil
+}
+
+func (db *Database) BitCountStringBytes(key []byte, start, end *int) (int64, error) {
+	if err := db.lockOpen(); err != nil {
+		return 0, err
+	}
+	defer db.operationMu.Unlock()
+
+	b, ok, err := db.borrowStringBytes(key)
 	if err != nil {
 		return 0, err
 	}
@@ -710,20 +434,29 @@ func (db *Database) bitCountStringBytesLocked(key []byte, start, end *int) (int6
 		return 0, nil
 	}
 	if start != nil && end != nil {
-		lo, hi, ok := normalizeRange(len(b), *start, *end)
+		lo, hi, ok := datastruct.NormalizeRange(len(b), *start, *end)
 		if !ok {
 			return 0, nil
 		}
 		b = b[lo : hi+1]
 	}
 	var count int64
+	for len(b) >= 8 {
+		count += int64(bits.OnesCount64(binary.LittleEndian.Uint64(b)))
+		b = b[8:]
+	}
 	for _, by := range b {
 		count += int64(bits.OnesCount8(by))
 	}
 	return count, nil
 }
 
-func (db *Database) bitOpStringBytesLocked(op string, destKey []byte, sourceKeys [][]byte) (int64, error) {
+func (db *Database) BitOpStringBytes(op string, destKey []byte, sourceKeys [][]byte) (_ int64, err error) {
+	if err = db.lockMutation(); err != nil {
+		return
+	}
+	defer db.unlockMutation(&err)
+
 	if len(sourceKeys) == 0 {
 		return 0, fmt.Errorf("ERR wrong number of arguments for 'bitop' command")
 	}
@@ -741,7 +474,7 @@ func (db *Database) bitOpStringBytesLocked(op string, destKey []byte, sourceKeys
 	sources := make([][]byte, len(sourceKeys))
 	maxLen := 0
 	for i := range sourceKeys {
-		data, ok, err := db.getStringBytesCopyLocked(sourceKeys[i])
+		data, ok, err := db.borrowStringBytes(sourceKeys[i])
 		if err != nil {
 			return 0, err
 		}
@@ -753,61 +486,57 @@ func (db *Database) bitOpStringBytesLocked(op string, destKey []byte, sourceKeys
 		}
 	}
 
+	// Build into independent storage before replacing a possibly aliased key.
 	result := make([]byte, maxLen)
 	switch op {
 	case "AND":
-		for i := 0; i < maxLen; i++ {
-			var value byte
-			if len(sources) > 0 && i < len(sources[0]) {
-				value = sources[0][i]
+		common := maxLen
+		for _, source := range sources {
+			common = min(common, len(source))
+		}
+		copy(result, sources[0][:common])
+		for _, source := range sources[1:] {
+			for i, b := range source[:common] {
+				result[i] &= b
 			}
-			for j := 1; j < len(sources); j++ {
-				var current byte
-				if i < len(sources[j]) {
-					current = sources[j][i]
-				}
-				value &= current
-			}
-			result[i] = value
 		}
 	case "OR":
-		for i := 0; i < maxLen; i++ {
-			var value byte
-			for j := range sources {
-				if i < len(sources[j]) {
-					value |= sources[j][i]
-				}
+		for _, source := range sources {
+			for i, b := range source {
+				result[i] |= b
 			}
-			result[i] = value
 		}
 	case "XOR":
-		for i := 0; i < maxLen; i++ {
-			var value byte
-			for j := range sources {
-				if i < len(sources[j]) {
-					value ^= sources[j][i]
-				}
+		for _, source := range sources {
+			for i, b := range source {
+				result[i] ^= b
 			}
-			result[i] = value
 		}
 	case "NOT":
-		for i := range sources[0] {
-			result[i] = ^sources[0][i]
+		for i, b := range sources[0] {
+			result[i] = ^b
 		}
 	}
-
-	if err := db.setStringBytesLocked(destKey, result); err != nil {
+	if err := db.storeOwnedValue(bytesToString(destKey), &datastruct.DataValue{
+		Value:          &datastruct.BytesString{Data: result},
+		LastAccessedAt: time.Now().UnixMilli(),
+	}); err != nil {
 		return 0, err
 	}
 	return int64(len(result)), nil
 }
 
-func (db *Database) bitPosStringBytesLocked(key []byte, bit int, start, end *int64, mode string) (int64, error) {
+func (db *Database) BitPosStringBytes(key []byte, bit int, start, end *int64, mode string) (int64, error) {
+	if err := db.lockOpen(); err != nil {
+		return 0, err
+	}
+	defer db.operationMu.Unlock()
+
 	if bit != 0 && bit != 1 {
 		return 0, fmt.Errorf("ERR bit is not an integer or out of range")
 	}
 
-	data, ok, err := db.getStringBytesCopyLocked(key)
+	data, ok, err := db.borrowStringBytes(key)
 	if err != nil {
 		return 0, err
 	}
@@ -826,59 +555,45 @@ func (db *Database) bitPosStringBytesLocked(key []byte, bit int, start, end *int
 		return 0, fmt.Errorf("ERR syntax error")
 	}
 
-	rangeSpecified := start != nil || end != nil
-	bitStart := 0
-	bitEnd := len(data)*8 - 1
-
-	if rangeSpecified {
-		if unit == "BYTE" {
-			startByte := int64(0)
-			endByte := int64(len(data) - 1)
-			if start != nil {
-				startByte = *start
-			}
-			if end != nil {
-				endByte = *end
-			}
-			lo, hi, ok := normalizeRange(len(data), int(startByte), int(endByte))
-			if !ok {
-				return -1, nil
-			}
-			bitStart = lo * 8
-			bitEnd = hi*8 + 7
-		} else {
-			totalBits := len(data) * 8
-			startBit := int64(0)
-			endBit := int64(totalBits - 1)
-			if start != nil {
-				startBit = *start
-			}
-			if end != nil {
-				endBit = *end
-			}
-			lo, hi, ok := normalizeRange(totalBits, int(startBit), int(endBit))
-			if !ok {
-				return -1, nil
-			}
-			bitStart = lo
-			bitEnd = hi
-		}
+	width := int64(1)
+	if unit == "BYTE" {
+		width = 8
+	}
+	totalBits := int64(len(data)) * 8
+	lo, hi := int64(0), totalBits/width-1
+	if start != nil {
+		lo = *start
+	}
+	if end != nil {
+		hi = *end
+	}
+	lo, hi, ok = datastruct.NormalizeRange(totalBits/width, lo, hi)
+	if !ok {
+		return -1, nil
 	}
 
-	for pos := bitStart; pos <= bitEnd; pos++ {
-		byteIndex := pos / 8
-		mask := byte(1 << (7 - uint(pos%8)))
-		currentBit := 0
-		if data[byteIndex]&mask != 0 {
-			currentBit = 1
+	// RESP numbers the most significant bit first. Scan whole words when
+	// aligned and handle the first and last partial words one bit at a time.
+	limit := (hi + 1) * width
+	for pos := lo * width; pos < limit; {
+		if pos%8 == 0 && limit-pos >= 64 {
+			word := binary.BigEndian.Uint64(data[pos/8:])
+			if bit == 0 {
+				word = ^word
+			}
+			if word != 0 {
+				return pos + int64(bits.LeadingZeros64(word)), nil
+			}
+			pos += 64
+			continue
 		}
-		if currentBit == bit {
-			return int64(pos), nil
+		if int((data[pos/8]>>(7-uint(pos%8)))&1) == bit {
+			return pos, nil
 		}
+		pos++
 	}
-
-	if bit == 0 && !rangeSpecified {
-		return int64(len(data) * 8), nil
+	if bit == 0 && start == nil && end == nil {
+		return totalBits, nil
 	}
 	return -1, nil
 }
@@ -890,31 +605,31 @@ func (db *Database) SetStringBytes(key, value []byte) error {
 // SetStringBytesTraced executes plain SET with an optional primary timing record.
 func (db *Database) SetStringBytesTraced(key, value []byte, row *writetrace.Request) (err error) {
 	k := bytesToString(key)
-	parallel := db.beginSetOperation(k)
+	stripe := db.beginSetOperation(k)
 	if row != nil {
 		row.KeyLock = row.Stamp()
 	}
-	if parallel && db.hasPersistence() && !db.closed {
+	if stripe != nil && db.hasPersistence() && !db.closed {
 		handled, writeErr := db.setPersistentString(key, value, row)
 		if handled {
-			db.endKeyOperation(k, true, true)
+			db.endKeyOperation(stripe, true)
 			return writeErr
 		}
 		// Fall back only after releasing both lower-level locks. Another
 		// command may change the key before the exclusive path rechecks it.
-		db.endKeyOperation(k, true, true)
+		db.endKeyOperation(stripe, true)
 		db.operationMu.Lock()
-		parallel = false
+		stripe = nil
 		if row != nil {
 			row.KeyLock = row.Stamp()
 		}
 	}
-	defer db.endKeyOperation(k, true, parallel)
+	defer db.endKeyOperation(stripe, true)
 	if db.closed {
 		err = errDatabaseClosed
 		return
 	}
-	if parallel {
+	if stripe != nil {
 		return db.setMemoryString(key, value)
 	}
 
@@ -924,231 +639,36 @@ func (db *Database) SetStringBytesTraced(key, value []byte, row *writetrace.Requ
 		err = db.finishMutation(err)
 	}()
 
-	return db.setStringBytesLocked(key, value)
-}
-
-func (db *Database) SetStringBytesWithOptions(key, value []byte, ttlMs int64, keepTTL bool, nx bool, xx bool) (result0 bool, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
+	if err := db.checkMemoryLimit(); err != nil {
+		return err
 	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.setStringBytesWithOptionsLocked(key, value, ttlMs, keepTTL, nx, xx)
+	sh := db.getShard(k)
+	sh.lock.Lock()
+	dv := sh.putString(k, sh.data[k], value, 0, time.Now().UnixMilli())
+	sh.lock.Unlock()
+	return db.recordChange(k, dv)
 }
 
 func (db *Database) SetStringBytesWithExpiryOptions(key, value []byte, ttlMs int64, expireAtMs int64, keepTTL bool, nx bool, xx bool) (result0 bool, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
+	if err = db.lockMutation(); err != nil {
 		return
 	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
+	defer db.unlockMutation(&err)
 	return db.setStringBytesWithExpiryOptionsLocked(key, value, ttlMs, expireAtMs, keepTTL, nx, xx)
 }
 
-func (db *Database) IncrStringBytes(key []byte) (result0 int64, err error) {
-	parallel := db.beginKeyOperation(bytesToString(key), true)
-	defer db.endKeyOperation(bytesToString(key), true, parallel)
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.incrStringBytesLocked(key)
+func (db *Database) IncrStringBytes(key []byte) (int64, error) {
+	return db.IncrByStringBytes(key, 1)
 }
 
-func (db *Database) IncrByStringBytes(key []byte, delta int64) (result0 int64, err error) {
-	parallel := db.beginKeyOperation(bytesToString(key), true)
-	defer db.endKeyOperation(bytesToString(key), true, parallel)
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.incrByStringBytesLocked(key, delta)
+func (db *Database) IncrByStringBytes(key []byte, delta int64) (int64, error) {
+	return db.changeStringInteger(key, delta, false)
 }
 
-func (db *Database) DecrStringBytes(key []byte) (result0 int64, err error) {
-	parallel := db.beginKeyOperation(bytesToString(key), true)
-	defer db.endKeyOperation(bytesToString(key), true, parallel)
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.decrStringBytesLocked(key)
+func (db *Database) DecrStringBytes(key []byte) (int64, error) {
+	return db.DecrByStringBytes(key, 1)
 }
 
-func (db *Database) DecrByStringBytes(key []byte, delta int64) (result0 int64, err error) {
-	parallel := db.beginKeyOperation(bytesToString(key), true)
-	defer db.endKeyOperation(bytesToString(key), true, parallel)
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.decrByStringBytesLocked(key, delta)
-}
-
-func (db *Database) AppendStringBytes(key, suffix []byte) (result0 int64, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.appendStringBytesLocked(key, suffix)
-}
-
-func (db *Database) StrLen(key []byte) (result0 int64, err error) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-	return db.strLenLocked(key)
-}
-
-func (db *Database) IncrByFloatStringBytes(key []byte, delta float64) (result0 string, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.incrByFloatStringBytesLocked(key, delta)
-}
-
-func (db *Database) GetRangeStringBytes(key []byte, start, end int) (result0 string, err error) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-	return db.getRangeStringBytesLocked(key, start, end)
-}
-
-func (db *Database) SetRangeStringBytes(key []byte, offset int, value []byte) (result0 int64, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.setRangeStringBytesLocked(key, offset, value)
-}
-
-func (db *Database) GetBitStringBytes(key []byte, offset int64) (result0 int64, err error) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-	return db.getBitStringBytesLocked(key, offset)
-}
-
-func (db *Database) SetBitStringBytes(key []byte, offset int64, bit int) (result0 int64, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.setBitStringBytesLocked(key, offset, bit)
-}
-
-func (db *Database) BitCountStringBytes(key []byte, start, end *int) (result0 int64, err error) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-	return db.bitCountStringBytesLocked(key, start, end)
-}
-
-func (db *Database) BitOpStringBytes(op string, destKey []byte, sourceKeys [][]byte) (result0 int64, err error) {
-	db.operationMu.Lock()
-	defer db.operationMu.Unlock()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-
-	db.beginMutation()
-	defer func() {
-		err = db.finishMutation(err)
-	}()
-
-	return db.bitOpStringBytesLocked(op, destKey, sourceKeys)
-}
-
-func (db *Database) BitPosStringBytes(key []byte, bit int, start, end *int64, mode string) (result0 int64, err error) {
-	db.operationMu.Lock()
-	defer db.endReadOperation()
-	if db.closed {
-		err = errDatabaseClosed
-		return
-	}
-	return db.bitPosStringBytesLocked(key, bit, start, end, mode)
+func (db *Database) DecrByStringBytes(key []byte, delta int64) (int64, error) {
+	return db.changeStringInteger(key, delta, true)
 }

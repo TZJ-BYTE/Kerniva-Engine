@@ -1,9 +1,13 @@
 package config
 
 import (
+	"bytes"
+	"cmp"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -75,46 +79,65 @@ func TestConfigRejectsUnknownYAMLField(t *testing.T) {
 }
 
 func TestGoPersistenceSwitches(t *testing.T) {
-	enabled, disabled := true, false
-	for _, tc := range []struct {
-		name                                   string
-		log, snapshot                          *bool
-		master                                 bool
-		wantLog, wantSnapshot, wantMaintenance bool
-	}{
-		{name: "default", master: true, wantLog: true, wantMaintenance: true},
-		{name: "enable only incremental log setting", log: &enabled, master: true, wantLog: true},
-		{name: "disable only incremental log setting", log: &disabled, master: true},
-		{name: "disable only snapshot setting", snapshot: &disabled, master: true, wantLog: true},
-		{name: "default log with snapshots", snapshot: &enabled, master: true, wantLog: true, wantSnapshot: true, wantMaintenance: true},
-		{name: "both", log: &enabled, snapshot: &enabled, master: true, wantLog: true, wantSnapshot: true, wantMaintenance: true},
-		{name: "log only", log: &enabled, snapshot: &disabled, master: true, wantLog: true},
-		{name: "snapshot only", log: &disabled, snapshot: &enabled, master: true, wantSnapshot: true},
-		{name: "memory", log: &disabled, snapshot: &disabled, master: true},
-		{name: "master switch", log: &enabled, snapshot: &enabled, master: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := defaultConfigNoEnv()
-			cfg.StorageBackend = StorageGoLog
-			cfg.PersistenceEnabled = tc.master
-			cfg.ColdStartStrategy = "load_all"
-			cfg.GoLogEnabled, cfg.SnapshotEnabled = tc.log, tc.snapshot
-			if !tc.wantLog && !tc.wantSnapshot {
-				cfg.DataDir = ""
-			}
-			if err := cfg.Validate(); err != nil {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	type switches struct{ log, snapshot string }
+	var modes []switches
+	states := []string{"", "false", "true"}
+	for _, log := range states {
+		for _, snapshot := range states {
+			modes = append(modes, switches{log, snapshot})
+		}
+	}
+	setOptional := func(name, value string) {
+		t.Helper()
+		t.Setenv(name, value)
+		if value == "" {
+			if err := os.Unsetenv(name); err != nil {
 				t.Fatal(err)
 			}
-			if got := cfg.UsesGoLog(); got != tc.wantLog {
-				t.Fatalf("incremental log enabled = %t, want %t", got, tc.wantLog)
+		}
+	}
+
+	for _, master := range []bool{false, true} {
+		t.Setenv("KERNIVA_PERSISTENCE_ENABLED", strconv.FormatBool(master))
+		for _, file := range modes {
+			settings := map[string]bool{}
+			if file.log != "" {
+				settings["go_log_enabled"] = file.log == "true"
 			}
-			if got := cfg.UsesGoSnapshot(); got != tc.wantSnapshot {
-				t.Fatalf("snapshot enabled = %t, want %t", got, tc.wantSnapshot)
+			if file.snapshot != "" {
+				settings["snapshot_enabled"] = file.snapshot == "true"
 			}
-			if got := cfg.AllowsGoLogMaintenance(); got != tc.wantMaintenance {
-				t.Fatalf("incremental log maintenance enabled = %t, want %t", got, tc.wantMaintenance)
+			raw, err := json.Marshal(settings)
+			if err != nil {
+				t.Fatal(err)
 			}
-		})
+			if err := os.WriteFile(path, raw, 0600); err != nil {
+				t.Fatal(err)
+			}
+			for _, env := range modes {
+				setOptional("KERNIVA_GO_LOG_ENABLED", env.log)
+				setOptional("KERNIVA_SNAPSHOT_ENABLED", env.snapshot)
+				cfg, err := LoadFromFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				log, snapshot := cmp.Or(env.log, file.log), cmp.Or(env.snapshot, file.snapshot)
+				wantLog, wantSnapshot := master && log != "false", master && snapshot == "true"
+				legacy := log == "" && snapshot == ""
+				wantMaintenance := wantLog && (legacy || wantSnapshot)
+				cfg.DataDir = ""
+				if valid := cfg.Validate() == nil; valid != (!wantLog && !wantSnapshot) {
+					t.Fatalf("master=%t file=%+v env=%+v: empty data_dir accepted=%t", master, file, env, valid)
+				}
+				if cfg.UsesGoLog() != wantLog || cfg.UsesGoSnapshot() != wantSnapshot ||
+					cfg.AllowsGoLogMaintenance() != wantMaintenance {
+					t.Fatalf("master=%t file=%+v env=%+v: got log=%t snapshot=%t maintenance=%t; want %t %t %t",
+						master, file, env, cfg.UsesGoLog(), cfg.UsesGoSnapshot(), cfg.AllowsGoLogMaintenance(),
+						wantLog, wantSnapshot, wantMaintenance)
+				}
+			}
+		}
 	}
 }
 
@@ -161,11 +184,21 @@ func TestShippedConfigurationsMatchDefaults(t *testing.T) {
 	if want.StorageBackend != StorageGoLog || want.ColdStartStrategy != "load_all" || !want.UsesGoLog() {
 		t.Fatalf("unexpected default storage configuration: %+v", want)
 	}
-	for _, path := range []string{"../config.yaml", "../config.golog.yaml"} {
-		got, err := LoadFromFile(path)
-		if err != nil || !reflect.DeepEqual(got, want) {
-			t.Fatalf("%s differs from built-in configuration: %+v, %v", path, got, err)
+	const canonical = "../config.yaml"
+	got, err := LoadFromFile(canonical)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s differs from built-in configuration: %+v, %v", canonical, got, err)
+	}
+	read := func(path string) []byte {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
 		}
+		return bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
+	}
+	if !bytes.Equal(read(canonical), read("../config.golog.yaml")) {
+		t.Fatal("refresh config.golog.yaml from config.yaml")
 	}
 }
 

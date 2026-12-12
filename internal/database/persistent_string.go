@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
-	"github.com/TZJ-BYTE/Kerniva/internal/rustengine"
+	"github.com/TZJ-BYTE/Kerniva/internal/golog"
 	"github.com/TZJ-BYTE/Kerniva/internal/writetrace"
 )
 
@@ -82,7 +82,7 @@ func (db *Database) setPersistentString(key, value []byte, row *writetrace.Reque
 	db.pendingStringWrites[index][stableKey] = pendingDone
 	lock := &db.hotLocks[index]
 	lock.Unlock()
-	err = db.writeBatchTraced([]rustengine.WriteOp{{Key: stringToBytesRO(stableKey), Value: encoded}}, row)
+	err = db.writeBatchTraced([]golog.WriteOp{{Key: stringToBytesRO(stableKey), Value: encoded}}, row)
 	lock.Lock()
 	if err != nil {
 		db.recordPersistenceError(err)

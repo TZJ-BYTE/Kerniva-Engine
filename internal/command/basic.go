@@ -2,16 +2,51 @@ package command
 
 import (
 	"errors"
+	"math"
+	"path"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
-	"path"
-
 	"github.com/TZJ-BYTE/Kerniva/internal/database"
 	"github.com/TZJ-BYTE/Kerniva/internal/protocol"
 )
+
+var errIntegerRange = errors.New("ERR value is not an integer or out of range")
+
+// Expiration arguments are expressed in seconds or milliseconds. Check both
+// ends of the input range before multiplying, including negative EXPIRE values.
+func parseMilliseconds(raw []byte, unit int64) (int64, error) {
+	// Absolute dates already exceed a 32-bit int. Preserve the wire grammar
+	// (optional minus, no leading plus) on both architectures.
+	n, err := strconv.ParseInt(protocol.BytesToString(raw), 10, 64)
+	if err != nil || raw[0] == '+' || n > math.MaxInt64/unit || n < math.MinInt64/unit {
+		return 0, errIntegerRange
+	}
+	return n * unit, nil
+}
+
+func parseSetExpiry(option, raw []byte) (ttl, expireAt int64, err error) {
+	name := strings.ToUpper(protocol.BytesToString(option))
+	var unit int64
+	switch name {
+	case "PX", "PXAT":
+		unit = 1
+	case "EX", "EXAT":
+		unit = 1000
+	default:
+		return 0, 0, errors.New("ERR syntax error")
+	}
+	ms, err := parseMilliseconds(raw, unit)
+	if err != nil || ms <= 0 {
+		return 0, 0, errIntegerRange
+	}
+	if name == "EXAT" || name == "PXAT" {
+		return 0, ms, nil
+	}
+	return ms, 0, nil
+}
 
 // SetCommand SET 命令
 type SetCommand struct{}
@@ -51,60 +86,16 @@ func (c *SetCommand) Execute(db *database.Database, args [][]byte) *protocol.Res
 			keepTTL = true
 		case equalsIgnoreCase(opt, []byte("GET")):
 			get = true
-		case equalsIgnoreCase(opt, []byte("EX")):
-			if ttlMs != 0 || expireAtMs != 0 || keepTTL {
-				return protocol.MakeError(errors.New("ERR syntax error"))
-			}
-			if i+1 >= len(args) {
-				return protocol.MakeError(errors.New("ERR syntax error"))
-			}
-			n, err := protocol.ParseInt(args[i+1])
-			if err != nil || n <= 0 {
-				return protocol.MakeError(errors.New("ERR value is not an integer or out of range"))
-			}
-			ttlMs = int64(n) * 1000
-			i++
-		case equalsIgnoreCase(opt, []byte("PX")):
-			if ttlMs != 0 || expireAtMs != 0 || keepTTL {
-				return protocol.MakeError(errors.New("ERR syntax error"))
-			}
-			if i+1 >= len(args) {
-				return protocol.MakeError(errors.New("ERR syntax error"))
-			}
-			n, err := protocol.ParseInt(args[i+1])
-			if err != nil || n <= 0 {
-				return protocol.MakeError(errors.New("ERR value is not an integer or out of range"))
-			}
-			ttlMs = int64(n)
-			i++
-		case equalsIgnoreCase(opt, []byte("EXAT")):
-			if ttlMs != 0 || expireAtMs != 0 || keepTTL {
-				return protocol.MakeError(errors.New("ERR syntax error"))
-			}
-			if i+1 >= len(args) {
-				return protocol.MakeError(errors.New("ERR syntax error"))
-			}
-			n, err := protocol.ParseInt(args[i+1])
-			if err != nil || n <= 0 {
-				return protocol.MakeError(errors.New("ERR value is not an integer or out of range"))
-			}
-			expireAtMs = int64(n) * 1000
-			i++
-		case equalsIgnoreCase(opt, []byte("PXAT")):
-			if ttlMs != 0 || expireAtMs != 0 || keepTTL {
-				return protocol.MakeError(errors.New("ERR syntax error"))
-			}
-			if i+1 >= len(args) {
-				return protocol.MakeError(errors.New("ERR syntax error"))
-			}
-			n, err := protocol.ParseInt(args[i+1])
-			if err != nil || n <= 0 {
-				return protocol.MakeError(errors.New("ERR value is not an integer or out of range"))
-			}
-			expireAtMs = int64(n)
-			i++
 		default:
-			return protocol.MakeError(errors.New("ERR syntax error"))
+			if ttlMs != 0 || expireAtMs != 0 || keepTTL || i+1 >= len(args) {
+				return protocol.MakeError(errors.New("ERR syntax error"))
+			}
+			var err error
+			ttlMs, expireAtMs, err = parseSetExpiry(opt, args[i+1])
+			if err != nil {
+				return protocol.MakeError(err)
+			}
+			i++
 		}
 	}
 
@@ -189,47 +180,25 @@ func (c *GetExCommand) Execute(db *database.Database, args [][]byte) *protocol.R
 	}
 
 	if len(args) > 1 {
-		if len(args) != 3 && len(args) != 2 {
-			return protocol.MakeError(errors.New("ERR syntax error"))
-		}
+		key := argString(args, 0)
 		switch {
 		case len(args) == 2 && equalsIgnoreCase(args[1], []byte("PERSIST")):
-			_, err := db.Persist(argString(args, 0))
-			if err != nil {
-				return protocol.MakeError(err)
+			_, err = db.Persist(key)
+		case len(args) == 3:
+			ttl, at, parseErr := parseSetExpiry(args[1], args[2])
+			if parseErr != nil {
+				return protocol.MakeError(parseErr)
 			}
-		case len(args) == 3 && equalsIgnoreCase(args[1], []byte("EX")):
-			n, err := protocol.ParseInt(args[2])
-			if err != nil || n <= 0 {
-				return protocol.MakeError(errors.New("ERR value is not an integer or out of range"))
-			}
-			db.Expire(argString(args, 0), int64(n)*1000)
-		case len(args) == 3 && equalsIgnoreCase(args[1], []byte("PX")):
-			n, err := protocol.ParseInt(args[2])
-			if err != nil || n <= 0 {
-				return protocol.MakeError(errors.New("ERR value is not an integer or out of range"))
-			}
-			db.Expire(argString(args, 0), int64(n))
-		case len(args) == 3 && equalsIgnoreCase(args[1], []byte("EXAT")):
-			n, err := protocol.ParseInt(args[2])
-			if err != nil || n <= 0 {
-				return protocol.MakeError(errors.New("ERR value is not an integer or out of range"))
-			}
-			_, err = db.PExpireAt(argString(args, 0), int64(n)*1000)
-			if err != nil {
-				return protocol.MakeError(err)
-			}
-		case len(args) == 3 && equalsIgnoreCase(args[1], []byte("PXAT")):
-			n, err := protocol.ParseInt(args[2])
-			if err != nil || n <= 0 {
-				return protocol.MakeError(errors.New("ERR value is not an integer or out of range"))
-			}
-			_, err = db.PExpireAt(argString(args, 0), int64(n))
-			if err != nil {
-				return protocol.MakeError(err)
+			if at != 0 {
+				_, err = db.PExpireAt(key, at)
+			} else {
+				_, err = db.ExpireWithOption(key, ttl, "")
 			}
 		default:
 			return protocol.MakeError(errors.New("ERR syntax error"))
+		}
+		if err != nil {
+			return protocol.MakeError(err)
 		}
 	}
 
@@ -277,138 +246,58 @@ func (c *ExistsCommand) Execute(db *database.Database, args [][]byte) *protocol.
 type ExpireCommand struct{}
 
 func (c *ExpireCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
-	if len(args) < 2 || len(args) > 3 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'expire' command"))
-	}
-
-	key := argString(args, 0)
-	ttl, err := protocol.ParseInt(args[1])
-	if err != nil {
-		return protocol.MakeError(errors.New("ERR value is not an integer or out of range"))
-	}
-
-	option, err := parseExpireOption(args[2:])
-	if err != nil {
-		return protocol.MakeError(err)
-	}
-	success, err := db.ExpireWithOption(key, int64(ttl)*1000, option)
-	if err != nil {
-		return protocol.MakeError(err)
-	}
-	if success {
-		return protocol.MakeInteger(1)
-	}
-	return protocol.MakeInteger(0)
+	return executeExpire(args, "expire", 1000, db.ExpireWithOption)
 }
 
 // ExpireTimeCommand EXPIRETIME 命令
 type ExpireTimeCommand struct{}
 
 func (c *ExpireTimeCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
-	if len(args) != 1 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'expiretime' command"))
-	}
-
-	expireAt, exists := db.GetExpireTime(argString(args, 0))
-	if !exists {
-		return protocol.MakeInteger(-2)
-	}
-	if expireAt == 0 {
-		return protocol.MakeInteger(-1)
-	}
-	return protocol.MakeInteger(expireAt / 1000)
+	return executeExpireTime(db, args, "expiretime", 1000)
 }
 
 // PExpireCommand PEXPIRE 命令
 type PExpireCommand struct{}
 
 func (c *PExpireCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
-	if len(args) < 2 || len(args) > 3 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'pexpire' command"))
-	}
-
-	ttl, err := protocol.ParseInt(args[1])
-	if err != nil {
-		return protocol.MakeError(errors.New("ERR value is not an integer or out of range"))
-	}
-
-	option, err := parseExpireOption(args[2:])
-	if err != nil {
-		return protocol.MakeError(err)
-	}
-	success, err := db.ExpireWithOption(argString(args, 0), int64(ttl), option)
-	if err != nil {
-		return protocol.MakeError(err)
-	}
-	if success {
-		return protocol.MakeInteger(1)
-	}
-	return protocol.MakeInteger(0)
+	return executeExpire(args, "pexpire", 1, db.ExpireWithOption)
 }
 
 // PExpireTimeCommand PEXPIRETIME 命令
 type PExpireTimeCommand struct{}
 
 func (c *PExpireTimeCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
-	if len(args) != 1 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'pexpiretime' command"))
-	}
-
-	expireAt, exists := db.GetExpireTime(argString(args, 0))
-	if !exists {
-		return protocol.MakeInteger(-2)
-	}
-	if expireAt == 0 {
-		return protocol.MakeInteger(-1)
-	}
-	return protocol.MakeInteger(expireAt)
+	return executeExpireTime(db, args, "pexpiretime", 1)
 }
 
 // ExpireAtCommand EXPIREAT 命令
 type ExpireAtCommand struct{}
 
 func (c *ExpireAtCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
-	if len(args) < 2 || len(args) > 3 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'expireat' command"))
-	}
-
-	ts, err := protocol.ParseInt(args[1])
-	if err != nil {
-		return protocol.MakeError(errors.New("ERR value is not an integer or out of range"))
-	}
-
-	option, err := parseExpireOption(args[2:])
-	if err != nil {
-		return protocol.MakeError(err)
-	}
-	success, err := db.PExpireAtWithOption(argString(args, 0), int64(ts)*1000, option)
-	if err != nil {
-		return protocol.MakeError(err)
-	}
-	if success {
-		return protocol.MakeInteger(1)
-	}
-	return protocol.MakeInteger(0)
+	return executeExpire(args, "expireat", 1000, db.PExpireAtWithOption)
 }
 
 // PExpireAtCommand PEXPIREAT 命令
 type PExpireAtCommand struct{}
 
 func (c *PExpireAtCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
+	return executeExpire(args, "pexpireat", 1, db.PExpireAtWithOption)
+}
+
+func executeExpire(args [][]byte, name string, millisecondsPerUnit int64, expire func(string, int64, string) (bool, error)) *protocol.Response {
 	if len(args) < 2 || len(args) > 3 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'pexpireat' command"))
+		return protocol.MakeError(errors.New("ERR wrong number of arguments for '" + name + "' command"))
 	}
 
-	ts, err := protocol.ParseInt(args[1])
+	ttl, err := parseMilliseconds(args[1], millisecondsPerUnit)
 	if err != nil {
-		return protocol.MakeError(errors.New("ERR value is not an integer or out of range"))
+		return protocol.MakeError(err)
 	}
-
 	option, err := parseExpireOption(args[2:])
 	if err != nil {
 		return protocol.MakeError(err)
 	}
-	success, err := db.PExpireAtWithOption(argString(args, 0), int64(ts), option)
+	success, err := expire(argString(args, 0), ttl, option)
 	if err != nil {
 		return protocol.MakeError(err)
 	}
@@ -579,9 +468,9 @@ func (c *RestoreCommand) Execute(db *database.Database, args [][]byte) *protocol
 	}
 
 	key := argString(args, 0)
-	ttl, err := protocol.ParseInt(args[1])
+	ttl, err := parseMilliseconds(args[1], 1)
 	if err != nil || ttl < 0 {
-		return protocol.MakeError(errors.New("ERR value is not an integer or out of range"))
+		return protocol.MakeError(errIntegerRange)
 	}
 
 	replace := false
@@ -602,19 +491,12 @@ func (c *RestoreCommand) Execute(db *database.Database, args [][]byte) *protocol
 		}
 	}
 
-	restoreTTL := int64(ttl)
 	if absTTL {
-		if ttl == 0 {
-			restoreTTL = 0
-		} else {
-			restoreTTL = int64(ttl) - time.Now().UnixMilli()
-			if restoreTTL <= 0 {
-				return protocol.MakeError(errors.New("ERR invalid expire time in 'restore' command"))
-			}
-		}
+		err = db.RestoreSerializedValueAt(key, args[2], ttl, replace)
+	} else {
+		err = db.RestoreSerializedValue(key, args[2], ttl, replace)
 	}
-
-	if err := db.RestoreSerializedValue(key, args[2], restoreTTL, replace); err != nil {
+	if err != nil {
 		return protocol.MakeError(err)
 	}
 	return protocol.MakeSimpleString("OK")
@@ -628,42 +510,15 @@ func (c *ScanCommand) Execute(db *database.Database, args [][]byte) *protocol.Re
 		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'scan' command"))
 	}
 
-	cursor, err := protocol.ParseInt(args[0])
-	if err != nil || cursor < 0 {
-		return protocol.MakeError(errors.New("ERR invalid cursor"))
-	}
-
-	pattern := "*"
-	count := 10
-	for i := 1; i < len(args); i++ {
-		switch {
-		case equalsIgnoreCase(args[i], []byte("MATCH")):
-			if i+1 >= len(args) {
-				return protocol.MakeError(errors.New("ERR syntax error"))
-			}
-			pattern = argString(args, i+1)
-			i++
-		case equalsIgnoreCase(args[i], []byte("COUNT")):
-			if i+1 >= len(args) {
-				return protocol.MakeError(errors.New("ERR syntax error"))
-			}
-			n, err := protocol.ParseInt(args[i+1])
-			if err != nil || n < 0 {
-				return protocol.MakeError(errors.New("ERR value is not an integer or out of range"))
-			}
-			if n > 0 {
-				count = n
-			}
-			i++
-		default:
-			return protocol.MakeError(errors.New("ERR syntax error"))
-		}
+	cursor, pattern, count, err := parseScanArgs(args)
+	if err != nil {
+		return protocol.MakeError(err)
 	}
 
 	keys := db.Keys()
 	// The cursor is an offset, so each page needs the same order for an unchanged keyspace.
 	sort.Strings(keys)
-	result := make([]string, 0, count)
+	result := make([]string, 0, min(count, len(keys)))
 	idx := cursor
 	for idx < len(keys) && len(result) < count {
 		key := keys[idx]
@@ -681,14 +536,51 @@ func (c *ScanCommand) Execute(db *database.Database, args [][]byte) *protocol.Re
 		idx++
 	}
 
-	nextCursor := "0"
-	if idx < len(keys) {
-		nextCursor = protocol.BytesToString(strconv.AppendInt(nil, int64(idx), 10))
+	if idx >= len(keys) {
+		idx = 0
+	}
+	return scanResponse(idx, result)
+}
+
+func parseScanArgs(args [][]byte) (int, string, int, error) {
+	cursor, err := protocol.ParseInt(args[0])
+	if err != nil || cursor < 0 {
+		return 0, "", 0, errors.New("ERR invalid cursor")
 	}
 
+	pattern := "*"
+	count := 10
+	for i := 1; i < len(args); i++ {
+		switch {
+		case equalsIgnoreCase(args[i], []byte("MATCH")):
+			if i+1 >= len(args) {
+				return 0, "", 0, errors.New("ERR syntax error")
+			}
+			pattern = argString(args, i+1)
+			i++
+		case equalsIgnoreCase(args[i], []byte("COUNT")):
+			if i+1 >= len(args) {
+				return 0, "", 0, errors.New("ERR syntax error")
+			}
+			n, err := protocol.ParseInt(args[i+1])
+			if err != nil || n < 0 {
+				return 0, "", 0, errors.New("ERR value is not an integer or out of range")
+			}
+			if n > 0 {
+				count = n
+			}
+			i++
+		default:
+			return 0, "", 0, errors.New("ERR syntax error")
+		}
+	}
+	return cursor, pattern, count, nil
+}
+
+func scanResponse(cursor int, values []string) *protocol.Response {
 	return protocol.MakeArrayResponses([]*protocol.Response{
-		protocol.MakeBulkString(nextCursor),
-		protocol.MakeArray(result),
+		protocol.MakeBulkString(strconv.Itoa(cursor)),
+		protocol.MakeArray(values),
 	})
 }
 
@@ -799,55 +691,46 @@ func (c *EchoCommand) Execute(db *database.Database, args [][]byte) *protocol.Re
 type TtlCommand struct{}
 
 func (c *TtlCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
-	if len(args) != 1 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'ttl' command"))
-	}
-
-	key := argString(args, 0)
-	expireAt, exists := db.GetExpireTime(key)
-	if !exists {
-		return protocol.MakeInteger(-2) // key 不存在
-	}
-
-	if expireAt == 0 {
-		return protocol.MakeInteger(-1) // 永不过期
-	}
-
-	// 计算剩余时间（秒）
-	now := time.Now().UnixMilli()
-	remaining := (expireAt - now) / 1000
-	if remaining <= 0 {
-		return protocol.MakeInteger(-2) // 已过期
-	}
-
-	return protocol.MakeInteger(remaining)
+	return executeTTL(db, args, "ttl", 1000)
 }
 
 // PttlCommand PTTL 命令
 type PttlCommand struct{}
 
 func (c *PttlCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
+	return executeTTL(db, args, "pttl", 1)
+}
+
+func executeExpireTime(db *database.Database, args [][]byte, name string, millisecondsPerUnit int64) *protocol.Response {
 	if len(args) != 1 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'pttl' command"))
+		return protocol.MakeError(errors.New("ERR wrong number of arguments for '" + name + "' command"))
 	}
-
-	key := argString(args, 0)
-	expireAt, exists := db.GetExpireTime(key)
+	expireAt, exists := db.GetExpireTime(argString(args, 0))
 	if !exists {
-		return protocol.MakeInteger(-2) // key 不存在
+		return protocol.MakeInteger(-2)
 	}
-
 	if expireAt == 0 {
-		return protocol.MakeInteger(-1) // 永不过期
+		return protocol.MakeInteger(-1)
 	}
+	return protocol.MakeInteger(expireAt / millisecondsPerUnit)
+}
 
-	// 计算剩余时间（毫秒）
+func executeTTL(db *database.Database, args [][]byte, name string, millisecondsPerUnit int64) *protocol.Response {
+	if len(args) != 1 {
+		return protocol.MakeError(errors.New("ERR wrong number of arguments for '" + name + "' command"))
+	}
+	expireAt, exists := db.GetExpireTime(argString(args, 0))
+	if !exists {
+		return protocol.MakeInteger(-2)
+	}
+	if expireAt == 0 {
+		return protocol.MakeInteger(-1)
+	}
 	remaining := expireAt - time.Now().UnixMilli()
-	if remaining <= 0 {
-		return protocol.MakeInteger(-2) // 已过期
+	if remaining < 0 {
+		return protocol.MakeInteger(-2)
 	}
-
-	return protocol.MakeInteger(remaining)
+	return protocol.MakeInteger(remaining / millisecondsPerUnit)
 }
 
 // IncrCommand INCR 命令
@@ -1001,35 +884,25 @@ func (c *SetNxCommand) Execute(db *database.Database, args [][]byte) *protocol.R
 type SetExCommand struct{}
 
 func (c *SetExCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
-	if len(args) != 3 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'setex' command"))
-	}
-	ttl, err := protocol.ParseInt(args[1])
-	if err != nil || ttl <= 0 {
-		return protocol.MakeError(errors.New("ERR value is not an integer or out of range"))
-	}
-	ok, err := db.SetStringBytesWithOptions(args[0], args[2], int64(ttl)*1000, false, false, false)
-	if err != nil {
-		return protocol.MakeError(err)
-	}
-	if !ok {
-		return protocol.MakeNull()
-	}
-	return protocol.MakeSimpleString("OK")
+	return executeSetEx(db, args, "setex", 1000)
 }
 
 // PSetExCommand PSETEX 命令
 type PSetExCommand struct{}
 
 func (c *PSetExCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
+	return executeSetEx(db, args, "psetex", 1)
+}
+
+func executeSetEx(db *database.Database, args [][]byte, name string, millisecondsPerUnit int64) *protocol.Response {
 	if len(args) != 3 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'psetex' command"))
+		return protocol.MakeError(errors.New("ERR wrong number of arguments for '" + name + "' command"))
 	}
-	ttl, err := protocol.ParseInt(args[1])
+	ttl, err := parseMilliseconds(args[1], millisecondsPerUnit)
 	if err != nil || ttl <= 0 {
-		return protocol.MakeError(errors.New("ERR value is not an integer or out of range"))
+		return protocol.MakeError(errIntegerRange)
 	}
-	ok, err := db.SetStringBytesWithOptions(args[0], args[2], int64(ttl), false, false, false)
+	ok, err := db.SetStringBytesWithOptions(args[0], args[2], ttl, false, false, false)
 	if err != nil {
 		return protocol.MakeError(err)
 	}

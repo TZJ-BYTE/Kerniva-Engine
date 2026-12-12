@@ -24,3 +24,15 @@ func TestParserEmptyBulkAndContinuousRequests(t *testing.T) {
 		t.Fatalf("next empty argument corrupted: %#v", next)
 	}
 }
+
+func TestAppendBulkOverlappingInput(t *testing.T) {
+	for offset := 0; offset <= 6; offset++ {
+		var buf [9]byte
+		src := buf[offset : offset+3]
+		copy(src, "abc")
+		got := AppendResponse(buf[:0], &Response{Type: BulkString, Value: src})
+		if string(got) != "$3\r\nabc\r\n" {
+			t.Fatalf("offset %d produced %q", offset, got)
+		}
+	}
+}
