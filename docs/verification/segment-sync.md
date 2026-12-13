@@ -75,6 +75,22 @@
 
 关闭追踪后，std 和 gnet 各运行 16 秒，每秒计划写入 10 次。每种入口各确认 160 笔，其中多字段 HSET 各 40 笔。强制终止后，每种入口的两库都恢复到序号 80，70 个末值全部匹配。覆盖范围限于进程退出，未模拟断电。
 
+## 跨过自动封段的慢写
+
+在 `8020b24` 对应的构建上，把 gnet 窗口延长至 310 秒，保留每秒 5 笔、两库交替和 300 秒封段周期。没有注入延迟。共确认并关联 1,549 笔写入，因落后跳过一个时隙，未补发。两个库的序号和提交同步次数分别为 775 和 774。客户端写入 P99 为 5.386 毫秒，只有一笔达到 100 毫秒。
+
+在第 300.801 秒采样时，两个库都已封存一个段，库 1 已提交到序号 752。约第 303 秒，库 1 的第 758 笔提交出现慢写。这是一次单字段 HSET，批次编号 1516，只有一个请求。以下耗时属于同一笔写入。
+
+| 计时区间 | 毫秒 |
+|---|---:|
+| 客户端发出到读完整个回复 | 464.2401 |
+| 日志排队 | 0.0030 |
+| 等写入器锁 | 0.0001 |
+| 写文件 `WriteAt` | 0.0392 |
+| 提交同步 `Sync` | 463.9616 |
+
+提交同步区间占这笔往返时间的 99.94%。上一笔和下一笔写入各用 0.808 和 0.847 毫秒。可以排除这笔请求主要在排队或等封段锁。仅凭调用前后的时间戳，无法区分文件系统、驱动、设备和线程调度的影响，也无法证明先前的 1.52 秒峰值与这笔慢写同源。
+
 ## 复验
 
 按 [README](../../README.md) 构建并配置动态库后运行。每次长稳使用新目录，下面以 Windows 的 std 入口为例。把两条命令的网络参数换成 `gnet` 并更换输出目录，可检查另一入口。
@@ -84,6 +100,7 @@ go test -race -count=10 -run '^(TestSeal.*|TestAgeSealsWithoutAdditionalWrites|T
 python -B -S -m unittest discover -s scripts -p test_golog_soak.py
 python -B scripts/golog_soak.py --server bin/kerniva-server.exe --library bin/kerniva_engine.dll --network std --rate 5 --duration 30 --heartbeat 10 --slow-ms 100 --batch-trace --out logs/trace-std-01
 python -B scripts/golog_soak.py --server bin/kerniva-server.exe --library bin/kerniva_engine.dll --network std --rate 10 --duration 16 --heartbeat 5 --crash-restart --out logs/crash-std-01
+python -B scripts/golog_soak.py --server bin/kerniva-server.exe --library bin/kerniva_engine.dll --network gnet --rate 5 --duration 310 --heartbeat 30 --slow-ms 100 --batch-trace --out logs/trace-rotation-01
 ~~~
 
 上述命令验证同步调用、请求关联、回滚和恢复条件。历史中断样本及计时实验的临时构建未放入仓库。

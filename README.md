@@ -225,6 +225,8 @@ Linux 使用 `bin/kerniva-server` 和 `bin/libkerniva_engine.so`，macOS 的库�
 
 要定位慢写，用新的输出目录，把上例的 `--crash-restart` 换成 `--batch-trace`。正常停机后，`write-timings.jsonl` 逐笔列出 `SET` 和 `HSET` 的客户端耗时及服务端各阶段耗时，单位为纳秒。`summary.json` 的 `slowest_writes` 给出每种命令最慢的一笔。追踪需额外内存，两种模式分开运行。只有 `status` 为 `passed` 才表示本次检查完成并通过，`running` 仅表示上次采样时仍在执行。
 
+一次 310 秒的 gnet 实测中，两库均已封段后出现了一笔 464.240 毫秒的 `HSET`，其中 463.962 毫秒落在提交同步调用内。[逐笔耗时与证据边界](docs/verification/segment-sync.md#跨过自动封段的慢写)
+
 脚本依次运行 Rust 测试、构建 release 动态库和 Go 二进制，再运行 Go 测试。原生库缺失或任一步失败会使脚本失败。原生持久化回归使用临时目录。
 
 从 WSL 的 ext4 仓库执行 `bash scripts/golog-unattended.sh --profile formal --redis-rewrite`，可依次跑正确性门禁、Redis 对照、后台维护和恢复测试。
