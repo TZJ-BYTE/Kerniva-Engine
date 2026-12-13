@@ -65,6 +65,7 @@ type Writer struct {
 	mu            sync.Mutex
 	active        activeFile
 	activeEnd     uint64
+	activeSynced  bool // This writer synced all current bytes, including any recovered prefix.
 	firstSequence uint64
 	lastSequence  uint64
 	firstWriteAt  time.Time
@@ -192,6 +193,7 @@ func (w *Writer) openActive(validEnd uint64) error {
 		if err := truncateAndSync(active, validEnd); err != nil {
 			return errors.Join(fmt.Errorf("truncate Go-log active tail: %w", err), active.Close())
 		}
+		w.activeSynced = true
 	}
 	if validEnd > uint64(len(logMagic)) {
 		if validEnd < uint64(len(logMagic)+frameHeaderBytes+batchHeaderBytes+recordHeaderBytes) {
@@ -388,6 +390,7 @@ func (w *Writer) writeFramesLocked(frames []byte, lastSequence uint64, count int
 		trace.Sequence = lastSequence - uint64(count-1)
 		trace.Write = trace.Stamp()
 	}
+	w.activeSynced = false
 	n, err := w.active.WriteAt(frames, int64(w.activeEnd))
 	if trace != nil {
 		trace.Written = trace.Stamp()
@@ -409,6 +412,7 @@ func (w *Writer) writeFramesLocked(frames []byte, lastSequence uint64, count int
 		if err != nil {
 			return w.rollbackLocked(fmt.Errorf("sync Go-log commit: %w", err))
 		}
+		w.activeSynced = true
 		w.syncCount++
 		if count > 1 {
 			w.groupBatches++
@@ -429,6 +433,7 @@ func (w *Writer) rollbackLocked(err error) error {
 		w.fault = errors.Join(err, fmt.Errorf("restore Go-log active prefix: %w", rollback))
 		return w.fault
 	}
+	w.activeSynced = true
 	return err
 }
 
@@ -441,11 +446,16 @@ func (w *Writer) sealLocked() error {
 }
 
 func (w *Writer) sealSegment(reopen bool) error {
-	if err := w.active.Sync(); err != nil {
-		return err
+	// An intact recovered segment may come from a writer with sync disabled.
+	// Only a successful sync of this exact file and prefix lets us skip it.
+	if !w.activeSynced {
+		if err := w.active.Sync(); err != nil {
+			return err
+		}
 	}
 	err := w.active.Close()
 	w.active = nil
+	w.activeSynced = false
 	if err != nil {
 		return err
 	}

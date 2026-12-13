@@ -3,6 +3,7 @@ package golog
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"hash/crc32"
 	"os"
 	"path/filepath"
@@ -72,6 +73,7 @@ func TestFrameEncoding(t *testing.T) {
 func TestWriterExcludesSecondOwnerAndSealsBySize(t *testing.T) {
 	directory := t.TempDir()
 	w := openTestWriter(t, directory, Options{SegmentBytes: 50, Sync: true})
+	first := countActiveSyncs(w)
 	second, err := openWithRecovery(directory, Options{}, nil, emptyRecovery)
 	if err == nil {
 		_ = second.Close()
@@ -82,6 +84,9 @@ func TestWriterExcludesSecondOwnerAndSealsBySize(t *testing.T) {
 	}
 	if err := w.Put([]byte("key"), []byte("second")); err != nil {
 		t.Fatal(err)
+	}
+	if first.syncs != 1 {
+		t.Fatalf("first segment synced %d times, want one commit sync", first.syncs)
 	}
 	firstFrame := requireFile(t, filepath.Join(directory, "log-00000000000000000001-00000000000000000001.seg"))
 	active := requireFile(t, filepath.Join(directory, activeName))
@@ -101,6 +106,95 @@ func TestWriterExcludesSecondOwnerAndSealsBySize(t *testing.T) {
 	}
 	if err := w.Reset(); err == nil {
 		t.Fatal("closed writer accepted reset")
+	}
+}
+
+func countActiveSyncs(w *Writer) *commitFile {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	file := &commitFile{activeFile: w.active, syncBefore: func(int) error { return nil }}
+	w.active = file
+	return file
+}
+
+func TestSealSyncsOnlyWhenNeeded(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts Options
+	}{{"direct", Options{Sync: true}}, {"queued", Options{Sync: true, GroupMax: 8}}, {"none", Options{}}} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := openTestWriter(t, t.TempDir(), tc.opts)
+			for _, seal := range []func() error{w.Seal, w.Close} {
+				file := countActiveSyncs(w)
+				if err := w.Reset(); err != nil {
+					t.Fatal(err)
+				}
+				if (file.syncs == 1) != tc.opts.Sync {
+					t.Fatalf("unexpected commit sync count %d", file.syncs)
+				}
+				if err := seal(); err != nil {
+					t.Fatal(err)
+				}
+				if file.syncs != 1 {
+					t.Fatalf("one-frame segment synced %d times", file.syncs)
+				}
+			}
+		})
+	}
+}
+
+func TestSealRecoveredPrefixRequiresSync(t *testing.T) {
+	dir := t.TempDir()
+	prefix := testSegment(t, 1, "before-restart")
+	if err := os.WriteFile(filepath.Join(dir, activeName), prefix, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recovered := func(string, func([]byte, []byte) error) (rustengine.GoLogRecovery, error) {
+		return rustengine.GoLogRecovery{LastSequence: 1, ActiveEnd: uint64(len(prefix))}, nil
+	}
+	w, err := openWithRecovery(dir, Options{Sync: true, MaxAge: time.Hour}, nil, recovered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = w.Close() })
+	file := countActiveSyncs(w)
+	file.syncBefore = func(int) error { return errInjectedCommit }
+	if err := w.Seal(); !errors.Is(err, errInjectedCommit) {
+		t.Fatalf("recovered prefix skipped sync or lost error: %v", err)
+	}
+	if stats := w.Stats(); stats.Fault == "" || stats.SealedSegments != 0 || stats.SyncCount != 0 {
+		t.Fatalf("failed seal published recovery data: %+v", stats)
+	}
+	if err := w.Reset(); !errors.Is(err, errInjectedCommit) {
+		t.Fatalf("writer lost seal fault: %v", err)
+	}
+}
+
+func TestSealAfterCommitRollback(t *testing.T) {
+	dir := t.TempDir()
+	w := openTestWriter(t, dir, Options{Sync: true})
+	file := countActiveSyncs(w)
+	file.syncBefore = func(n int) error {
+		if n == 2 {
+			return errInjectedCommit
+		}
+		return nil
+	}
+	if err := w.Put([]byte("k"), []byte("saved")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Reset(); !errors.Is(err, errInjectedCommit) {
+		t.Fatalf("failed sync returned %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if file.syncs != 3 || w.Stats().SyncCount != 1 {
+		t.Fatalf("expected commit, failed sync and rollback sync, got %d calls", file.syncs)
+	}
+	got := requireFile(t, filepath.Join(dir, "log-00000000000000000001-00000000000000000001.seg"))
+	if !bytes.Equal(got, testSegment(t, 1, "saved")) {
+		t.Fatalf("rollback sealed unexpected bytes: %x", got)
 	}
 }
 
@@ -126,6 +220,7 @@ func TestReopenTruncatesUnconfirmedTail(t *testing.T) {
 	if got := requireFile(t, activePath); !bytes.Equal(got, prefix) {
 		t.Fatalf("active prefix was changed: %x", got)
 	}
+	file := countActiveSyncs(reopened)
 	if err := reopened.Delete([]byte("key")); err != nil {
 		t.Fatal(err)
 	}
@@ -136,11 +231,21 @@ func TestReopenTruncatesUnconfirmedTail(t *testing.T) {
 	if newFrame[20] != 2 {
 		t.Fatalf("reopened writer used record type %d", newFrame[20])
 	}
+	// The unsynced delete invalidates the sync done by recovery's truncate.
+	if err := reopened.Close(); err != nil || file.syncs != 1 {
+		t.Fatalf("close after tail repair: syncs=%d err=%v", file.syncs, err)
+	}
 }
 
 func TestAgeSealsWithoutAdditionalWrites(t *testing.T) {
+	t.Run("sync", func(t *testing.T) { checkAgeSeal(t, true) })
+	t.Run("none", func(t *testing.T) { checkAgeSeal(t, false) })
+}
+
+func checkAgeSeal(t *testing.T, commitSync bool) {
 	directory := t.TempDir()
-	w := openTestWriter(t, directory, Options{MaxAge: 20 * time.Millisecond})
+	w := openTestWriter(t, directory, Options{Sync: commitSync, MaxAge: 20 * time.Millisecond})
+	file := countActiveSyncs(w)
 	if err := w.Reset(); err != nil {
 		t.Fatal(err)
 	}
@@ -151,6 +256,9 @@ func TestAgeSealsWithoutAdditionalWrites(t *testing.T) {
 			t.Fatalf("age sealing failed: %s", stats.Fault)
 		}
 		if stats.SealedSegments == 1 && stats.ActiveBytes == uint64(len(logMagic)) {
+			if file.syncs != 1 {
+				t.Fatalf("aged segment synced %d times", file.syncs)
+			}
 			return
 		}
 		if time.Now().After(deadline) {
