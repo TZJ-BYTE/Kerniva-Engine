@@ -148,6 +148,8 @@ scripts/                    构建、清理、测试和 TCP benchmark
 
 ## 验证与性能
 
+[工程难点与复盘](docs/engineering-challenges.md)按问题记录成因、解决难度、失败尝试、验证证据和未决事项。同步写入的几次尖峰、并发隔离的适用范围和下一轮对照方案见文档开头。
+
 ### 代码审计和回归
 
 2026 年 12 月 12 日的[代码审计](docs/verification/codebase-audit.md)覆盖 39 个模块。按审计时工作区的同一口径，Windows 服务端编译涉及的仓内 Go 源码从 21,950 行降至 17,919 行。全库非测试代码净减 4,129 行，测试和模型净增 4,251 行。[逐模块处置与行数](docs/verification/optimization-20261212/modules.csv)
