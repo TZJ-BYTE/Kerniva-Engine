@@ -1,12 +1,21 @@
 package database
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/TZJ-BYTE/Kerniva/internal/writetrace"
+)
 
 func (db *Database) HSetMany(key string, fields, values []string) (int64, error) {
+	return db.HSetManyTraced(key, fields, values, nil)
+}
+
+// HSetManyTraced executes HSET with an optional primary timing record.
+func (db *Database) HSetManyTraced(key string, fields, values []string, row *writetrace.Request) (int64, error) {
 	if len(fields) != len(values) || len(fields) == 0 {
 		return 0, fmt.Errorf("ERR wrong number of arguments for 'hset' command")
 	}
-	return db.hSetFields(key, fields, values, true)
+	return db.hSetFields(key, fields, values, true, row)
 }
 
 func (db *Database) DeleteManyWithError(keys []string) (deleted int64, err error) {

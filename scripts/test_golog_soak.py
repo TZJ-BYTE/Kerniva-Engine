@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, nullcontext, redirect_stderr
 from io import BytesIO, StringIO
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -73,6 +74,47 @@ class SoakTests(unittest.TestCase):
             expected = self.assertRaisesRegex(soak.Failure, error) if error else nullcontext()
             with self.subTest(recovered=recovered, seq=seq, sync=sync), expected:
                 soak.sample(SimpleNamespace(wal_mib=1), report, [(Mock(return_value=info), None)], recovered)
+
+    def test_trace_matches_database_by_socket_and_checks_commit(self):
+        rows = [dict(local_port=p, conn_ordinal=2 + seq, command=verb,
+                     batch=dict(sequence=seq, size=1, id=2*p + seq))
+                for seq, verb in enumerate(("SET", "HSET"), 1) for p in (9001, 9000)]
+        summary = dict(type="summary", drops=0, kept=4, seen=4)
+        for fault in ("", "sequence", "ordinal", "duplicate", "batch", "drop", "missing"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder)
+                events = [*rows, summary]
+                if fault == "sequence":
+                    events[0] = dict(rows[0], batch=dict(rows[0]["batch"], sequence=3))
+                elif fault == "ordinal":
+                    events[0] = dict(rows[0], conn_ordinal=7)
+                elif fault == "duplicate":
+                    events[1] = rows[0]
+                elif fault == "batch":
+                    events[1] = dict(rows[1], batch=rows[0]["batch"])
+                elif fault == "drop":
+                    events[-1] = dict(summary, drops=1, seen=5)
+                elif fault == "missing":
+                    events.pop()
+                (path / "server-batches.jsonl").write_text("".join(json.dumps(r) + "\n" for r in events))
+                trace = {(9000 + db, 2 + seq): (db, seq, verb, 100 + db)
+                         for seq, verb in enumerate(("SET", "HSET"), 1) for db in (0, 1)}
+                report = dict(confirmed=[2, 2])
+                expected = self.assertRaises(soak.Failure) if fault else nullcontext()
+                with patch("golog_batch_report.phases", return_value={"sync": 42}), expected:
+                    soak.join_trace(path, trace, report)
+                if not fault:
+                    worst = report["slowest_writes"]["HSET"]
+                    self.assertEqual((worst["db"], worst["client_ns"], worst["phases_ns"]["sync"]), (1, 101, 42))
+
+    def test_invalid_trace_modes_rejected_before_startup(self):
+        for opts in (["--crash-restart"], ["--duration", "81000"]):
+            argv = ["soak", "--server", "unused", "--out", "unused", "--batch-trace", *opts]
+            with patch.object(sys, "argv", argv), patch.object(soak, "run") as run, redirect_stderr(StringIO()):
+                with self.assertRaises(SystemExit) as stopped:
+                    soak.main()
+                self.assertEqual(stopped.exception.code, 2)
+                run.assert_not_called()
 
     def test_existing_run_is_never_overwritten(self):
         with tempfile.TemporaryDirectory() as folder:

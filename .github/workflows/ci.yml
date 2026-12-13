@@ -36,7 +36,7 @@ jobs:
           python-version: '3.12'
       - name: Python standard-library tests
         run: python -B -S -m unittest discover -s scripts -p "test_*.py" -v
-      - name: Verify acknowledged writes after process termination
+      - name: Verify crash recovery and match writes to commit timings
         shell: bash
         run: |
           server=bin/kerniva-server
@@ -48,6 +48,8 @@ jobs:
           for network in std gnet; do
             python -B scripts/golog_soak.py --server "$server" --library "$library" \
               --out "logs/soak-$network" --network "$network" --duration 4 --crash-restart
+            python -B scripts/golog_soak.py --server "$server" --library "$library" \
+              --out "logs/trace-$network" --network "$network" --duration 4 --batch-trace
           done
       - uses: actions/setup-node@v4
         if: runner.os == 'Linux'

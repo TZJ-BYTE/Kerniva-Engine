@@ -1,4 +1,4 @@
-// Package writetrace records bounded timing data for the primary's plain SET path.
+// Package writetrace records bounded timings for primary SET, HSET and observer requests.
 package writetrace
 
 import (
@@ -7,7 +7,8 @@ import (
 	"errors"
 	"os"
 	"sync/atomic"
-	"time"
+
+	"github.com/TZJ-BYTE/Kerniva/internal/latencyclock"
 )
 
 const capacity = 262144
@@ -15,7 +16,8 @@ const capacity = 262144
 var active atomic.Pointer[Recorder]
 
 type Recorder struct {
-	origin  time.Time
+	origin  int64
+	start   int64
 	file    *os.File
 	rows    []Request
 	next    atomic.Uint64
@@ -64,14 +66,15 @@ func Open(path string) (*Recorder, error) {
 	if err != nil {
 		return nil, err
 	}
-	r := &Recorder{origin: time.Now(), file: file, rows: make([]Request, capacity)}
+	origin, start := latencyclock.Origin()
+	r := &Recorder{origin: origin, start: start, file: file, rows: make([]Request, capacity)}
 	active.Store(r)
 	return r, nil
 }
 
 func Active() *Recorder { return active.Load() }
 
-func (r *Recorder) Stamp() int64 { return time.Since(r.origin).Nanoseconds() }
+func (r *Recorder) Stamp() int64 { return latencyclock.Since(r.start).Nanoseconds() }
 
 func (r *Recorder) Begin(port int, ordinal uint64, command string, parsed int64) *Request {
 	i := r.next.Add(1) - 1
@@ -98,7 +101,7 @@ func (r *Recorder) Close() (err error) {
 	defer func() { err = errors.Join(err, r.file.Close()) }()
 	output := bufio.NewWriterSize(r.file, 128<<10)
 	encoder := json.NewEncoder(output)
-	if err := encoder.Encode(map[string]any{"type": "meta", "schema_version": 1, "origin_unix_ns": r.origin.UnixNano(), "capacity": len(r.rows), "connection_identity": "client TCP port and 1-based parsed command ordinal"}); err != nil {
+	if err := encoder.Encode(map[string]any{"type": "meta", "schema_version": 1, "origin_unix_ns": r.origin, "capacity": len(r.rows), "connection_identity": "client TCP port and 1-based parsed command ordinal"}); err != nil {
 		return err
 	}
 	seen := r.next.Load()

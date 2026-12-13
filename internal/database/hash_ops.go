@@ -12,11 +12,12 @@ import (
 	"time"
 
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
+	"github.com/TZJ-BYTE/Kerniva/internal/writetrace"
 )
 
-func (db *Database) hSetFields(key string, fields, values []string, countBeforeEviction bool) (int64, error) {
+func (db *Database) hSetFields(key string, fields, values []string, countBeforeEviction bool, row *writetrace.Request) (int64, error) {
 	if db.hasPersistence() {
-		created, handled, err := db.setPersistentHashFields(key, fields, values)
+		created, handled, err := db.setPersistentHashFields(key, fields, values, row)
 		if handled {
 			if countBeforeEviction && err != nil {
 				return 0, err
@@ -29,13 +30,19 @@ func (db *Database) hSetFields(key string, fields, values []string, countBeforeE
 		return 0, err
 	}
 	defer db.operationMu.Unlock()
-	return db.hSetFieldsOperationLocked(key, fields, values, countBeforeEviction)
+	if row != nil {
+		row.KeyLock = row.Stamp()
+	}
+	return db.hSetFieldsOperationLocked(key, fields, values, countBeforeEviction, row)
 }
 
 // setPersistentHashFields runs under the same key and lifecycle locks as SET.
 // Only resident, non-expiring hashes qualify. Never mutate the published map.
-func (db *Database) setPersistentHashFields(key string, fields, values []string) (int64, bool, error) {
+func (db *Database) setPersistentHashFields(key string, fields, values []string, row *writetrace.Request) (int64, bool, error) {
 	stripe := db.beginSetOperation(key)
+	if row != nil {
+		row.KeyLock = row.Stamp()
+	}
 	defer db.endKeyOperation(stripe, true)
 	if stripe == nil {
 		return 0, false, nil
@@ -64,7 +71,7 @@ func (db *Database) setPersistentHashFields(key string, fields, values []string)
 	size := base + growth
 	reservation := int64(len(key)) + size + max(int64(128), 2*size)
 	var created int64
-	handled, err := db.commitPersistentValue(key, reservation, nil, func() (*datastruct.DataValue, int64) {
+	handled, err := db.commitPersistentValue(key, reservation, row, func() (*datastruct.DataValue, int64) {
 		next := &datastruct.Hash{Data: make(map[string]string, len(h.Data)+1)}
 		maps.Copy(next.Data, h.Data)
 		var delta int64
@@ -74,7 +81,7 @@ func (db *Database) setPersistentHashFields(key string, fields, values []string)
 	return created, handled, err
 }
 
-func (db *Database) hSetFieldsOperationLocked(key string, fields, values []string, countBeforeEviction bool) (created int64, err error) {
+func (db *Database) hSetFieldsOperationLocked(key string, fields, values []string, countBeforeEviction bool, row *writetrace.Request) (created int64, err error) {
 	if db.tryUpdateResident(key, func(dv *datastruct.DataValue, room int64) (int64, bool) {
 		h, ok := dv.Value.(*datastruct.Hash)
 		if !ok || h == nil || !hashWriteFits(h, fields, values, room) {
@@ -87,6 +94,7 @@ func (db *Database) hSetFieldsOperationLocked(key string, fields, values []strin
 		return created, nil
 	}
 	db.beginMutation()
+	db.mutation.trace = row
 	defer func() {
 		err = db.finishMutation(err)
 		if countBeforeEviction && err != nil {
@@ -513,7 +521,7 @@ func (db *Database) incrementHash(key, field string, next func(string, bool) (st
 }
 
 func (db *Database) HSet(key, field, value string) (int64, error) {
-	return db.hSetFields(key, []string{field}, []string{value}, false)
+	return db.hSetFields(key, []string{field}, []string{value}, false, nil)
 }
 
 func (db *Database) HMSet(key string, fields, values []string) error {
@@ -530,7 +538,7 @@ func (db *Database) HMSet(key string, fields, values []string) error {
 		}
 		return db.finishMutation(err)
 	}
-	_, err := db.hSetFieldsOperationLocked(key, fields, values, false)
+	_, err := db.hSetFieldsOperationLocked(key, fields, values, false, nil)
 	return err
 }
 

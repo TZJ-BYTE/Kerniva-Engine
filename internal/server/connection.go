@@ -37,7 +37,9 @@ func (ctx *ConnectionContext) enqueueRequest(req *protocol.Request, parseErr err
 	if req != nil {
 		if ctx.trace != nil {
 			ctx.traceOrdinal++
-			if (req.Cmd == "SET" && len(req.Args) == 2) || req.Cmd == "INFO" || (req.Cmd == "SELECT" && len(req.Args) == 1) {
+			if (req.Cmd == "SET" && len(req.Args) == 2) ||
+				(req.Cmd == "HSET" && len(req.Args) >= 3 && len(req.Args)%2 == 1) ||
+				req.Cmd == "INFO" || (req.Cmd == "SELECT" && len(req.Args) == 1) {
 				queued.ordinal = ctx.traceOrdinal
 				queued.parsed = ctx.trace.Stamp()
 			}
@@ -117,7 +119,8 @@ func runConnectionCommands(ctx *ConnectionContext, manager *database.DBManager, 
 				out = protocol.AppendErrorString(out, req.err.Error())
 				closeAfter = true
 			} else {
-				if req.ordinal != 0 {
+				// A queued HSET only returns QUEUED. EXEC owns the eventual write.
+				if req.ordinal != 0 && !(req.name == "HSET" && ctx.Tx != nil && ctx.Tx.InMulti) {
 					ctx.traceRequest = ctx.trace.Begin(ctx.tracePort, req.ordinal, req.name, req.parsed)
 				}
 				out, closeAfter = dispatchCommand(out, ctx, manager, registry, req.name, req.args)

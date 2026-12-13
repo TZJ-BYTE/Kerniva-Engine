@@ -6,12 +6,17 @@ import (
 
 	"github.com/TZJ-BYTE/Kerniva/internal/database"
 	"github.com/TZJ-BYTE/Kerniva/internal/protocol"
+	"github.com/TZJ-BYTE/Kerniva/internal/writetrace"
 )
 
 // HSetCommand HSET 命令
 type HSetCommand struct{}
 
 func (c *HSetCommand) Execute(db *database.Database, args [][]byte) *protocol.Response {
+	return c.executeTraced(db, args, nil)
+}
+
+func (c *HSetCommand) executeTraced(db *database.Database, args [][]byte, row *writetrace.Request) *protocol.Response {
 	if len(args) < 3 || len(args)%2 == 0 {
 		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'hset' command"))
 	}
@@ -23,7 +28,7 @@ func (c *HSetCommand) Execute(db *database.Database, args [][]byte) *protocol.Re
 		fields = append(fields, argString(args, i))
 		values = append(values, argString(args, i+1))
 	}
-	created, err := db.HSetMany(key, fields, values)
+	created, err := db.HSetManyTraced(key, fields, values, row)
 	if err != nil {
 		return protocol.MakeError(err)
 	}

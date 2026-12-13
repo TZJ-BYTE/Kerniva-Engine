@@ -172,7 +172,7 @@ func executeAndAppend(dst []byte, ctx *ConnectionContext, manager *database.DBMa
 		return out, false
 	}
 
-	resp := registry.ExecuteContext(ctx.requestContext(), ctx.DB, cmd, args)
+	resp := registry.ExecuteContextTraced(ctx.requestContext(), ctx.DB, cmd, args, ctx.traceRequest)
 	dst = protocol.AppendResponse(dst, resp)
 	protocol.ReleaseResponse(resp)
 	return dst, false

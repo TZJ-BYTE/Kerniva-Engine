@@ -29,18 +29,24 @@ def check(ok, message):
         raise Failure(message)
 
 
-def connect(stack, port, db, data, report):
+def connect(stack, port, db, data, report, trace=None):
     sock = stack.enter_context(socket.create_connection((HOST, port), timeout=5))
     reader = stack.enter_context(sock.makefile("rb"))
+    ordinal = 0
 
     def call(verb, *args):
-        start = time.perf_counter()
+        nonlocal ordinal
+        ordinal += 1
+        start = time.perf_counter_ns()
         try:
             sock.sendall(resp_request(verb, *args))
             value = resp_reply(reader, verb)
         except (OSError, RuntimeError, ValueError) as exc:
             raise Failure(f"db{db} {verb} {type(exc).__name__}") from exc
-        ms = (time.perf_counter() - start) * 1000
+        elapsed = time.perf_counter_ns() - start
+        if trace is not None and verb in ("SET", "HSET"):
+            trace[sock.getsockname()[1], ordinal] = db, report["confirmed"][db] + 1, verb, elapsed
+        ms = elapsed / 1_000_000
         calls = report["calls"]
         calls[verb] = calls.get(verb, 0) + 1
         maxima = report["max_ms"]
@@ -67,7 +73,7 @@ def fields(call):
 
 
 @contextmanager
-def server(args, root, report, crash=False):
+def server(args, root, report, crash=False, trace=None):
     port = report["port"]
     with socket.socket() as probe:
         probe.bind((HOST, port))
@@ -84,6 +90,8 @@ def server(args, root, report, crash=False):
     }
     (root / "config.json").write_text(json.dumps(config), encoding="utf-8")
     env = {k: v for k, v in os.environ.items() if not k.startswith("KERNIVA_")}
+    if trace is not None:
+        env["KERNIVA_GOLOG_BATCH_TRACE"] = str(args.out.resolve() / "server-batches.jsonl")
     if args.library:
         env["KERNIVA_ENGINE_LIBRARY"] = str(args.library.resolve(strict=True))
     cmd = [str(args.server.resolve(strict=True)), "-config", "config.json", "-stop-file", "stop"]
@@ -100,7 +108,7 @@ def server(args, root, report, crash=False):
                     check(time.perf_counter() < deadline, "startup timeout")
                     time.sleep(0.05)
             with ExitStack() as stack:
-                yield [(connect(stack, port, db, data, report),
+                yield [(connect(stack, port, db, data, report, trace),
                         connect(stack, port, db, data, report)) for db in range(2)]
             check(proc.poll() is None, "server exited unexpectedly")
             if crash:
@@ -111,6 +119,45 @@ def server(args, root, report, crash=False):
         finally:
             if proc.poll() is None:
                 proc.kill()
+
+
+def join_trace(out, trace, report):
+    from golog_batch_report import phases, records
+
+    # The soak has a single write in flight. Each successful write must have
+    # its own sync and its own sequence in the selected database.
+    check(len(trace) == sum(report["confirmed"]), "incomplete client trace")
+    seen, summary, worst = 0, None, {}
+    batches = set()
+    with (out / "write-timings.jsonl").open("x", encoding="utf-8") as timings:
+        for row in records(out / "server-batches.jsonl"):
+            check(summary is None, "data after server trace summary")
+            if row.get("type") == "meta":
+                continue
+            if row.get("type") == "summary":
+                summary = row
+                continue
+            seen += 1
+            if row["command"] in ("INFO", "SELECT"):
+                continue
+            identity = row["local_port"], row["conn_ordinal"]
+            check(identity in trace, "unexpected or duplicate traced write")
+            db, seq, verb, elapsed = trace.pop(identity)
+            batch = row["batch"]
+            check(row["command"] == verb and batch["sequence"] == seq and batch["size"] == 1,
+                  "trace command or commit mismatch")
+            spans = phases(row)
+            check(batch["id"] not in batches, "repeated single-write batch")
+            batches.add(batch["id"])
+            check(sum(spans.values()) <= elapsed, "server phases exceed client exchange")
+            sample = dict(db=db, sequence=seq, command=verb, client_ns=elapsed,
+                          batch=batch["id"], phases_ns=spans)
+            print(json.dumps(sample), file=timings)
+            if verb not in worst or elapsed > worst[verb]["client_ns"]:
+                worst[verb] = sample
+    check(not trace and summary and summary["drops"] == 0 and summary["seen"] == summary["kept"] == seen,
+          "incomplete server trace")
+    report["slowest_writes"] = worst
 
 
 def publish(args, report):
@@ -179,7 +226,8 @@ def verify(clients, model):
 
 def run(args, root, report):
     model = [{}, {}]
-    with server(args, root, report, args.crash_restart) as clients:
+    trace = {} if args.batch_trace else None
+    with server(args, root, report, args.crash_restart, trace) as clients:
         sample(args, report, clients)
         publish(args, report)
         start = time.perf_counter()
@@ -205,6 +253,8 @@ def run(args, root, report):
         sample(args, report, clients)
         report["missed_slots"] = args.duration * args.rate - sum(report["confirmed"])
         check(sum(report["confirmed"]) >= 4, "incomplete workload")
+    if trace is not None:
+        join_trace(args.out, trace, report)
     if args.crash_restart:
         report["status"] = "recovering"
         publish(args, report)
@@ -226,11 +276,17 @@ def main():
     parser.add_argument("--heartbeat", type=int, default=30, help="sample interval in seconds")
     parser.add_argument("--wal-mib", type=int, default=128, help="abort above sampled WAL size")
     parser.add_argument("--slow-ms", type=int, default=250, help="count calls at or above threshold")
-    parser.add_argument("--crash-restart", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--crash-restart", action="store_true")
+    mode.add_argument("--batch-trace", action="store_true",
+                      help="join client writes with server timings exported on graceful shutdown")
     args = parser.parse_args()
     if not (0 <= args.port <= 65535 and args.duration >= 2 and 1 <= args.heartbeat <= 300
             and args.wal_mib > 0 and args.slow_ms > 0):
         parser.error("invalid port, duration (>=2), heartbeat (1..300), WAL or latency threshold")
+    # Four SELECT/INFO pairs, two initial and two final samples, plus heartbeats.
+    if args.batch_trace and args.rate * args.duration + 12 + 2 * (args.duration // args.heartbeat) > 262144:
+        parser.error("run exceeds server trace capacity, reduce duration or rate")
     report = dict(status="running", network=args.network, port=args.port, duration_s=args.duration,
                   rate=args.rate, slow_ms=args.slow_ms, slow_calls=0, slow_by_command={},
                   calls={}, max_ms={}, elapsed_s=0, missed_slots=0,

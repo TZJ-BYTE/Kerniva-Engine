@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -80,11 +81,26 @@ func TestWriteTraceJoinsTCPOrdinalAndCommit(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = connection.Close() })
 			_ = connection.SetDeadline(time.Now().Add(3 * time.Second))
-			const pipeline = "*1\r\n$4\r\nPING\r\n*2\r\n$6\r\nSELECT\r\n$1\r\n0\r\n*3\r\n$3\r\nset\r\n$14\r\ntrace-test-key\r\n$16\r\ntrace-test-value\r\n"
-			if _, err := io.WriteString(connection, pipeline); err != nil {
+			// The first HSET creates the hash under the exclusive lock. Later
+			// updates qualify for the resident hash path. EXEC commits sequence
+			// four without attributing it to the queued command's TCP ordinal.
+			var pipeline bytes.Buffer
+			for _, args := range [][]string{
+				{"PING"}, {"SELECT", "0"}, {"set", "trace-test-key", "trace-test-value"},
+				{"hset", "trace-test-hash", "trace-test-field", "trace-test-value"},
+				{"HSET", "trace-test-hash", "trace-test-field", "trace-test-replaced", "trace-test-other", "trace-test-added"},
+				{"MULTI"}, {"HSET", "trace-test-hash", "trace-test-queued", "trace-test-value"}, {"EXEC"},
+				{"HSET", "trace-test-hash", "trace-test-queued", "trace-test-replaced"},
+			} {
+				fmt.Fprintf(&pipeline, "*%d\r\n", len(args))
+				for _, arg := range args {
+					fmt.Fprintf(&pipeline, "$%d\r\n%s\r\n", len(arg), arg)
+				}
+			}
+			if _, err := pipeline.WriteTo(connection); err != nil {
 				t.Fatal(err)
 			}
-			const reply = "+PONG\r\n+OK\r\n+OK\r\n"
+			const reply = "+PONG\r\n+OK\r\n+OK\r\n:1\r\n:1\r\n+OK\r\n+QUEUED\r\n*1\r\n:1\r\n:0\r\n"
 			received := make([]byte, len(reply))
 			if _, err := io.ReadFull(connection, received); err != nil || string(received) != reply {
 				t.Fatalf("replies = %q, %v", received, err)
@@ -116,26 +132,39 @@ func TestWriteTraceJoinsTCPOrdinalAndCommit(t *testing.T) {
 				t.Fatal("trace contains request arguments")
 			}
 			lines := bytes.Split(bytes.TrimSpace(data), []byte("\n"))
-			if len(lines) != 4 {
-				t.Fatalf("expected header, SELECT, SET and summary, got %s", data)
+			if len(lines) != 7 {
+				t.Fatalf("expected header, SELECT, SET, three HSETs and summary, got %s", data)
 			}
-			var observer, row writetrace.Request
+			var observer writetrace.Request
 			if err := json.Unmarshal(lines[1], &observer); err != nil {
 				t.Fatal(err)
 			}
-			if err := json.Unmarshal(lines[2], &row); err != nil {
-				t.Fatal(err)
-			}
+
 			if observer.Port != port || observer.Ordinal != 2 || observer.Command != "SELECT" || observer.ExecutionLock < observer.Dispatch || observer.Batch.ID != 0 || !observer.SendOK {
 				t.Fatalf("observer trace = %+v", observer)
 			}
-			if row.Port != port || row.Ordinal != 3 || row.Command != "SET" || row.Batch.Size != 1 || row.Batch.Sequence != 1 || row.Batch.Failed || !row.SendOK || (row.Batch.Dequeue != 0) != (tc.group > 1) {
-				t.Fatalf("SET trace = %+v", row)
-			}
-			phases := []int64{row.Parsed, row.Dispatch, row.ExecutionLock, row.KeyLock, row.Queue, row.Batch.Locked, row.Batch.Append, row.Batch.Write, row.Batch.Written, row.Batch.Sync, row.Batch.Synced, row.Batch.Release, row.Result, row.Encode, row.Send, row.Sent}
-			for i := 1; i < len(phases); i++ {
-				if phases[i-1] == 0 || phases[i-1] > phases[i] {
-					t.Fatalf("unordered SET phases: %v", phases)
+			for i, want := range []struct {
+				cmd               string
+				ordinal, sequence uint64
+			}{
+				{"SET", 3, 1}, {"HSET", 4, 2}, {"HSET", 5, 3}, {"HSET", 9, 5},
+			} {
+				var row writetrace.Request
+				if err := json.Unmarshal(lines[i+2], &row); err != nil {
+					t.Fatal(err)
+				}
+				if row.Port != port || row.Ordinal != want.ordinal || row.Command != want.cmd || row.Batch.ID == 0 || row.Batch.Size != 1 || row.Batch.Sequence != want.sequence || row.Batch.Failed || !row.SendOK || (row.Batch.Dequeue != 0) != (tc.group > 1) {
+					t.Fatalf("expected %+v, got trace %+v", want, row)
+				}
+				phases := []int64{row.Parsed, row.Dispatch, row.ExecutionLock, row.KeyLock, row.Queue}
+				if tc.group > 1 {
+					phases = append(phases, row.Batch.Dequeue)
+				}
+				phases = append(phases, row.Batch.Locked, row.Batch.Append, row.Batch.Write, row.Batch.Written, row.Batch.Sync, row.Batch.Synced, row.Batch.Release, row.Result, row.Encode, row.Send, row.Sent)
+				for j := 1; j < len(phases); j++ {
+					if phases[j-1] == 0 || phases[j-1] > phases[j] {
+						t.Fatalf("unordered %s phases at ordinal %d: %v", row.Command, row.Ordinal, phases)
+					}
 				}
 			}
 		})

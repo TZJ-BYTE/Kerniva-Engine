@@ -9,6 +9,7 @@ import (
 
 	"github.com/TZJ-BYTE/Kerniva/internal/database"
 	"github.com/TZJ-BYTE/Kerniva/internal/protocol"
+	"github.com/TZJ-BYTE/Kerniva/internal/writetrace"
 )
 
 // CommandRegistry 命令注册表
@@ -55,6 +56,11 @@ func (r *CommandRegistry) Execute(db *database.Database, cmdName string, args []
 }
 
 func (r *CommandRegistry) ExecuteContext(ctx context.Context, db *database.Database, cmdName string, args [][]byte) *protocol.Response {
+	return r.ExecuteContextTraced(ctx, db, cmdName, args, nil)
+}
+
+// ExecuteContextTraced keeps dispatch and validation identical for traced commands.
+func (r *CommandRegistry) ExecuteContextTraced(ctx context.Context, db *database.Database, cmdName string, args [][]byte, row *writetrace.Request) *protocol.Response {
 	if ctx.Err() != nil {
 		return protocol.MakeError(ctx.Err())
 	}
@@ -69,6 +75,13 @@ func (r *CommandRegistry) ExecuteContext(ctx context.Context, db *database.Datab
 	}
 	if invalid := r.Validate(cmdName, args); invalid != nil {
 		return invalid
+	}
+	if row != nil {
+		if traced, ok := cmd.(interface {
+			executeTraced(*database.Database, [][]byte, *writetrace.Request) *protocol.Response
+		}); ok {
+			return traced.executeTraced(db, args, row)
+		}
 	}
 	if contextual, ok := cmd.(interface {
 		ExecuteContext(context.Context, *database.Database, [][]byte) *protocol.Response
