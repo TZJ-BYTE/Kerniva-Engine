@@ -97,7 +97,7 @@ class SoakTests(unittest.TestCase):
                 elif fault == "missing":
                     events.pop()
                 (path / "server-batches.jsonl").write_text("".join(json.dumps(r) + "\n" for r in events))
-                trace = {(9000 + db, 2 + seq): (db, seq, verb, 100 + db)
+                trace = {(9000 + db, 2 + seq): (db, seq, verb, 1000 * seq, 100 + db)
                          for seq, verb in enumerate(("SET", "HSET"), 1) for db in (0, 1)}
                 report = dict(confirmed=[2, 2])
                 expected = self.assertRaises(soak.Failure) if fault else nullcontext()
@@ -105,11 +105,14 @@ class SoakTests(unittest.TestCase):
                     soak.join_trace(path, trace, report)
                 if not fault:
                     worst = report["slowest_writes"]["HSET"]
+                    self.assertEqual(worst["client_start_ns"], 2000)
                     self.assertEqual((worst["db"], worst["client_ns"], worst["phases_ns"]["sync"]), (1, 101, 42))
 
     def test_invalid_trace_modes_rejected_before_startup(self):
-        for opts in (["--crash-restart"], ["--duration", "81000"]):
-            argv = ["soak", "--server", "unused", "--out", "unused", "--batch-trace", *opts]
+        for opts in (["--batch-trace", "--crash-restart"], ["--batch-trace", "--duration", "81000"],
+                     ["--disk-sample-ms", "10"], ["--batch-trace", "--disk-sample-ms", "0"],
+                     ["--batch-trace", "--disk-sample-ms", "1"]):
+            argv = ["soak", "--server", "unused", "--out", "unused", *opts]
             with patch.object(sys, "argv", argv), patch.object(soak, "run") as run, redirect_stderr(StringIO()):
                 with self.assertRaises(SystemExit) as stopped:
                     soak.main()

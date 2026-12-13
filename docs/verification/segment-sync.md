@@ -91,16 +91,43 @@
 
 提交同步区间占这笔往返时间的 99.94%。上一笔和下一笔写入各用 0.808 和 0.847 毫秒。可以排除这笔请求主要在排队或等封段锁。仅凭调用前后的时间戳，无法区分文件系统、驱动、设备和线程调度的影响，也无法证明先前的 1.52 秒峰值与这笔慢写同源。
 
+## 对照系统调用与整盘活动
+
+在 `0db3925` 的服务端代码上，串行运行两个 320 秒的 gnet 窗口。两库交替，每秒计划写 5 笔，`GOMAXPROCS=4`，提交使用 `strong/sync`。每 10 毫秒请求一次整盘计数，慢调用阈值为 100 毫秒。两轮都没有注入延迟。
+
+| 构建 | 确认写入 | 跳过时隙 | 客户端写入 P99 毫秒 | 最慢写入毫秒 | 最长同步毫秒 | 慢同步次数 |
+|---|---:|---:|---:|---:|---:|---:|
+| 加 Go 运行时跟踪 | 1,595 | 5 | 201.149 | 927.313 | 926.994 | 27 |
+| 常规构建 | 1,600 | 0 | 10.014 | 30.611 | 22.354 | 0 |
+
+两轮都逐笔核对了序号和批次，并在采样时核对累计同步次数。每个库各封存一个段。P99 取最近秩。各列最大值独立计算，第二轮最慢写入自身的同步耗时为 16.621 毫秒。两轮前 30 秒整盘分别读取约 3.46 GB 和 0.018 GB，背景负载不同。不能用这两行的差值估算跟踪开销或性能收益。
+
+第一轮使用临时 Go overlay，在同步计时的前后加批次标记，把 Go 运行时跟踪缓存在内存中，停机后导出。1,595 笔写入各匹配一对标记和一次调用栈含 `writeFramesLocked`、`os.(*File).Sync`、`syscall.FlushFileBuffers` 的系统调用。按 goroutine 配对进入与离开事件，跨跟踪分段时同线程的 `Syscall → Syscall` 仅延续原状态。
+
+27 笔慢同步都在开头第 4.4 至 14.0 秒发起。它们从进入刷新系统调用到离开该状态的总时间，占这 27 对标记总时长的 **99.988%**。调用退出后等待 Go 重新调度的时间占比低于 0.001%。首末批之间的运行时跟踪跨度比 Windows 性能计数器（QPC）跨度长约 0.37%，因此占比仅使用跟踪内部的时间，下面的请求耗时只用 QPC。
+
+最慢的是库 0 第 16 笔提交，批次 31，多字段 HSET。客户端耗时 927.313 毫秒，其中同步占 926.994 毫秒。同步期间有 92 个完整采样区间，合计覆盖 920.038 至 920.201 毫秒。整盘在这些区间内累计读取 2,637,202,432 字节，写入 1,490,944 字节，采到的最大队列深度为 2,723。
+
+这组数据将主要等待定位在刷新系统调用期间。该区间仍包括操作系统暂停线程的时间。整盘计数包含其他进程的读写，没有逐请求的刷新耗时，无法据此划分文件系统、驱动和设备各自的耗时，也不能追溯解释上一次的 464 毫秒慢写。
+
+### 采样如何关联到同步
+
+[采样器](../../scripts/golog_windows_disk_sampler.py)按临时日志目录的盘符核对物理盘编号和计数器实例，在独立进程里读取 `IOCTL_DISK_PERFORMANCE`。样本先在内存中累积，停止后写入 `host/`。原始元数据含主机名和本地路径，分享前请检查。采样预算按运行时长加 90 秒计算，超过 262,144 个计划间隔时，需增加间隔或缩短时长。
+
+[关联脚本](../../scripts/golog_soak_disk.py)用两条约束求服务端相对计时原点在客户端 QPC 上的范围。解析请求发生在客户端开始发送以后，开始提交回复发生在客户端读完回复以前。取所有写入的约束交集，两端各留 1 纳秒的取整余量。只统计两次采样的完整观测时间都落在同步区间内的计数差。缺少完整区间时 `inside` 为 `null`，不能推断磁盘空闲。时钟范围无交集、计数器回退、盘号不符或采样未覆盖请求都会使验证失败。
+
 ## 复验
 
 按 [README](../../README.md) 构建并配置动态库后运行。每次长稳使用新目录，下面以 Windows 的 std 入口为例。把两条命令的网络参数换成 `gnet` 并更换输出目录，可检查另一入口。
 
 ~~~powershell
 go test -race -count=10 -run '^(TestSeal.*|TestAgeSealsWithoutAdditionalWrites|TestReopenTruncatesUnconfirmedTail|TestWriterExcludesSecondOwnerAndSealsBySize|TestCommitQueue.*|TestWriteTrace.*)$' ./internal/golog ./internal/server
-python -B -S -m unittest discover -s scripts -p test_golog_soak.py
+python -B -S -m unittest discover -s scripts -p 'test_golog_soak*.py'
 python -B scripts/golog_soak.py --server bin/kerniva-server.exe --library bin/kerniva_engine.dll --network std --rate 5 --duration 30 --heartbeat 10 --slow-ms 100 --batch-trace --out logs/trace-std-01
 python -B scripts/golog_soak.py --server bin/kerniva-server.exe --library bin/kerniva_engine.dll --network std --rate 10 --duration 16 --heartbeat 5 --crash-restart --out logs/crash-std-01
 python -B scripts/golog_soak.py --server bin/kerniva-server.exe --library bin/kerniva_engine.dll --network gnet --rate 5 --duration 310 --heartbeat 30 --slow-ms 100 --batch-trace --out logs/trace-rotation-01
+$env:GOMAXPROCS = '4'
+python -B scripts/golog_soak.py --server bin/kerniva-server.exe --library bin/kerniva_engine.dll --network gnet --rate 5 --duration 320 --heartbeat 30 --slow-ms 100 --batch-trace --disk-sample-ms 10 --out logs/trace-disk-01
 ~~~
 
-上述命令验证同步调用、请求关联、回滚和恢复条件。历史中断样本及计时实验的临时构建未放入仓库。
+最后一条命令在 Windows 上用常规构建复验整盘关联。它不启用 Go 运行时跟踪，也不保证重现慢写。历史中断样本及计时实验的临时构建未放入仓库。

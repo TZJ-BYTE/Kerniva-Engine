@@ -227,6 +227,8 @@ Linux 使用 `bin/kerniva-server` 和 `bin/libkerniva_engine.so`，macOS 的库�
 
 一次 310 秒的 gnet 实测中，两库均已封段后出现了一笔 464.240 毫秒的 `HSET`，其中 463.962 毫秒落在提交同步调用内。[逐笔耗时与证据边界](docs/verification/segment-sync.md#跨过自动封段的慢写)
 
+Windows 上使用 CPython 3.10 或更新版本时，可用 `--batch-trace --disk-sample-ms 10 --slow-ms 100 --duration 320` 同时观察临时日志所在物理盘。`summary.json` 的 `disk.slowest` 最多列出 10 笔同步耗时达到阈值的写入。`inside` 为空表示缺少完整采样区间。整盘读写包括其他进程的活动，无法单独归给某次写入。[计时方法和实测结果](docs/verification/segment-sync.md#对照系统调用与整盘活动)
+
 脚本依次运行 Rust 测试、构建 release 动态库和 Go 二进制，再运行 Go 测试。原生库缺失或任一步失败会使脚本失败。原生持久化回归使用临时目录。
 
 从 WSL 的 ext4 仓库执行 `bash scripts/golog-unattended.sh --profile formal --redis-rewrite`，可依次跑正确性门禁、Redis 对照、后台维护和恢复测试。

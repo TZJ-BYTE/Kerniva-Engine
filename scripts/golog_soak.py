@@ -11,10 +11,12 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 
 from golog_persistence_modes_check import resp_request, resp_reply
+import golog_soak_disk as disk
 
 
 HOST = "127.0.0.1"
@@ -45,7 +47,7 @@ def connect(stack, port, db, data, report, trace=None):
             raise Failure(f"db{db} {verb} {type(exc).__name__}") from exc
         elapsed = time.perf_counter_ns() - start
         if trace is not None and verb in ("SET", "HSET"):
-            trace[sock.getsockname()[1], ordinal] = db, report["confirmed"][db] + 1, verb, elapsed
+            trace[sock.getsockname()[1], ordinal] = db, report["confirmed"][db] + 1, verb, start, elapsed
         ms = elapsed / 1_000_000
         calls = report["calls"]
         calls[verb] = calls.get(verb, 0) + 1
@@ -142,7 +144,7 @@ def join_trace(out, trace, report):
                 continue
             identity = row["local_port"], row["conn_ordinal"]
             check(identity in trace, "unexpected or duplicate traced write")
-            db, seq, verb, elapsed = trace.pop(identity)
+            db, seq, verb, start, elapsed = trace.pop(identity)
             batch = row["batch"]
             check(row["command"] == verb and batch["sequence"] == seq and batch["size"] == 1,
                   "trace command or commit mismatch")
@@ -150,7 +152,7 @@ def join_trace(out, trace, report):
             check(batch["id"] not in batches, "repeated single-write batch")
             batches.add(batch["id"])
             check(sum(spans.values()) <= elapsed, "server phases exceed client exchange")
-            sample = dict(db=db, sequence=seq, command=verb, client_ns=elapsed,
+            sample = dict(db=db, sequence=seq, command=verb, client_start_ns=start, client_ns=elapsed,
                           batch=batch["id"], phases_ns=spans)
             print(json.dumps(sample), file=timings)
             if verb not in worst or elapsed > worst[verb]["client_ns"]:
@@ -227,7 +229,11 @@ def verify(clients, model):
 def run(args, root, report):
     model = [{}, {}]
     trace = {} if args.batch_trace else None
-    with server(args, root, report, args.crash_restart, trace) as clients:
+    with ExitStack() as stack:
+        sampler = None
+        if args.disk_sample_ms is not None:
+            sampler = stack.enter_context(disk.capture(args, root))
+        clients = stack.enter_context(server(args, root, report, args.crash_restart, trace))
         sample(args, report, clients)
         publish(args, report)
         start = time.perf_counter()
@@ -244,6 +250,7 @@ def run(args, root, report):
             report["elapsed_s"] = round(time.perf_counter() - start, 3)
             report["missed_slots"] = slot - sum(report["confirmed"])
             if now >= heartbeat:
+                check(sampler is None or sampler.poll() is None, "disk sampler exited early")
                 sample(args, report, clients)
                 publish(args, report)
                 heartbeat = now + args.heartbeat
@@ -253,8 +260,12 @@ def run(args, root, report):
         sample(args, report, clients)
         report["missed_slots"] = args.duration * args.rate - sum(report["confirmed"])
         check(sum(report["confirmed"]) >= 4, "incomplete workload")
+        check(sampler is None or sampler.poll() is None, "disk sampler exited early")
     if trace is not None:
         join_trace(args.out, trace, report)
+    if sampler is not None:
+        report["disk"] = disk.analyze(args.out, args.slow_ms)
+        check(report["disk"]["drive"] == root.drive.upper(), "wrong WAL drive")
     if args.crash_restart:
         report["status"] = "recovering"
         publish(args, report)
@@ -280,6 +291,8 @@ def main():
     mode.add_argument("--crash-restart", action="store_true")
     mode.add_argument("--batch-trace", action="store_true",
                       help="join client writes with server timings exported on graceful shutdown")
+    parser.add_argument("--disk-sample-ms", type=int,
+                        help="Windows only, sample the WAL's whole disk alongside --batch-trace")
     args = parser.parse_args()
     if not (0 <= args.port <= 65535 and args.duration >= 2 and 1 <= args.heartbeat <= 300
             and args.wal_mib > 0 and args.slow_ms > 0):
@@ -287,6 +300,13 @@ def main():
     # Four SELECT/INFO pairs, two initial and two final samples, plus heartbeats.
     if args.batch_trace and args.rate * args.duration + 12 + 2 * (args.duration // args.heartbeat) > 262144:
         parser.error("run exceeds server trace capacity, reduce duration or rate")
+    if args.disk_sample_ms is not None:
+        if os.name != "nt" or not args.batch_trace or args.disk_sample_ms <= 0:
+            parser.error("--disk-sample-ms requires Windows, --batch-trace and a positive interval")
+        if sys.implementation.name != "cpython" or sys.version_info < (3, 10):
+            parser.error("cross-process disk sampling requires CPython 3.10 or newer")
+        if (args.duration + disk.GRACE_SECONDS) * 1000 > 262144 * args.disk_sample_ms:
+            parser.error("run exceeds disk sample budget, reduce duration or increase interval")
     report = dict(status="running", network=args.network, port=args.port, duration_s=args.duration,
                   rate=args.rate, slow_ms=args.slow_ms, slow_calls=0, slow_by_command={},
                   calls={}, max_ms={}, elapsed_s=0, missed_slots=0,
@@ -301,7 +321,8 @@ def main():
             run(args, Path(folder).resolve(), report)
         report["status"] = "passed"
     except (Exception, KeyboardInterrupt) as exc:
-        report.update(status="failed", error=str(exc) if isinstance(exc, Failure) else type(exc).__name__)
+        safe = isinstance(exc, (Failure, disk.DiskError))
+        report.update(status="failed", error=str(exc) if safe else type(exc).__name__)
     publish(args, report)
     return int(report["status"] != "passed")
 
