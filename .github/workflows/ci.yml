@@ -51,6 +51,25 @@ jobs:
             python -B scripts/golog_soak.py --server "$server" --library "$library" \
               --out "logs/trace-$network" --network "$network" --duration 4 --batch-trace
           done
+      - name: Check delayed sync, rollback and recovery over TCP
+        if: runner.os == 'Linux'
+        env:
+          KERNIVA_ENGINE_LIBRARY: bin/libkerniva_engine.so
+        run: |
+          python -B -S scripts/golog_slow_sync.py --out logs/slow-sync --reps 1 --delays 100 --group 1 \
+            --cases existing new mset queued lazy exec-script exec-copy exec-move exec-flush flushall
+          python -B -S scripts/golog_slow_sync.py --out logs/slow-writes --reps 1 --delays 100 --nets std \
+            --writes RESTORE BLMPOP SMOVE ZDIFFSTORE XREADGROUP
+          python -B -S scripts/golog_write_recovery.py --server bin/kerniva-server --out logs/write-recovery \
+            --writes PEXPIREAT MSET HINCRBY BLMOVE SMOVE ZINTERSTORE XREADGROUP XACK
+          python -B -S scripts/golog_write_recovery.py --server bin/kerniva-server --out logs/write-rollback \
+            --fail-sync --nets std --writes SET PERSIST MSET HINCRBY BLMOVE SMOVE ZINTERSTORE XREADGROUP XACK
+      - name: Recheck isolated commits on a Linux replica
+        if: runner.os == 'Linux'
+        run: |
+          export KERNIVA_ENGINE_LIBRARY="$PWD/bin/libkerniva_engine.so"
+          export KERNIVA_MAINTAINER="$PWD/bin/kerniva-maintainer"
+          go test -mod=readonly -count=3 -race -v -run '^TestIsolatedCommitReplicaRecovery$' ./internal/gologreplica
       - uses: actions/setup-node@v4
         if: runner.os == 'Linux'
         with:
@@ -69,6 +88,7 @@ jobs:
         run: |
           python -B tests/formal/persistence_edit.py
           python -B tests/formal/pending_commit.py
+          python -B tests/formal/resident_reads.py
           python -B -m pip install --only-binary=:all: z3-solver==5.5.0
           python -B tests/formal/zrange.py
           python -B tests/formal/resp_integer.py

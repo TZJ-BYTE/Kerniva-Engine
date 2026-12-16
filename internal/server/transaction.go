@@ -30,12 +30,33 @@ func dispatchCommand(dst []byte, ctx *ConnectionContext, manager *database.DBMan
 	// execution gate with a durable write without stalling unrelated GETs.
 	observer := cmd == "INFO" || (cmd == "SELECT" && len(args) == 1) || (cmd == "PING" && len(args) <= 1)
 	db := ctx.DB
-	if hotKey || (observer && (ctx.Tx == nil || !ctx.Tx.InMulti)) {
-		database.LockSharedExecution(db)
+	inMulti := ctx.Tx != nil && ctx.Tx.InMulti
+	if db.HasResidentReads() && cmd != "GET" && cmd != "INCR" && !(cmd == "SET" && len(args) == 2) {
+		// Validate and later run the very same handlers, even if a runtime
+		// registration changes while this command is waiting for the gate.
+		registry = registry.Snapshot()
+		if (hotKey || observer) && !registry.IsBuiltin(cmd) {
+			hotKey, observer = false, false
+		}
+	}
+	if hotKey || (observer && !inMulti) {
+		if !database.TryLockSharedExecution(db) {
+			if !inMulti && db.HasResidentReads() && (cmd == "GET" || cmd == "HGET") {
+				if out, ok := tryIndependentRead(dst, ctx, cmd, args); ok {
+					return out, false
+				}
+			}
+			database.LockSharedExecution(db)
+		}
 		defer database.UnlockSharedExecution(db)
 	} else {
 		database.LockExecution(db)
 		defer database.UnlockExecution(db)
+		if db.HasResidentReads() && (!inMulti || cmd == "EXEC") {
+			if keys, ok := executionKeys(ctx, manager, registry, cmd, args); ok {
+				database.AllowIndependentReads(db, keys)
+			}
+		}
 	}
 	if row := ctx.traceRequest; row != nil {
 		row.ExecutionLock = row.Stamp()
@@ -105,13 +126,8 @@ func dispatchCommandLocked(dst []byte, ctx *ConnectionContext, manager *database
 	}
 
 	switch cmd {
-	case "COPY":
-		resp := makeCopyResponse(manager, ctx, args)
-		dst = protocol.AppendResponse(dst, resp)
-		protocol.ReleaseResponse(resp)
-		return dst, false
-	case "MOVE":
-		resp := makeMoveResponse(manager, ctx, args)
+	case "COPY", "MOVE":
+		resp := makeTransferResponse(manager, ctx.DB, cmd, args)
 		dst = protocol.AppendResponse(dst, resp)
 		protocol.ReleaseResponse(resp)
 		return dst, false
@@ -172,7 +188,11 @@ func executeAndAppend(dst []byte, ctx *ConnectionContext, manager *database.DBMa
 		return out, false
 	}
 
-	resp := registry.ExecuteContextTraced(ctx.requestContext(), ctx.DB, cmd, args, ctx.traceRequest)
+	request := ctx.requestContext()
+	if (cmd == "EVAL" || cmd == "EVALSHA") && ctx.DB.HasResidentReads() && registry.IsBuiltin(cmd) {
+		request = command.WithScriptReadIsolation(request, ctx.DB)
+	}
+	resp := registry.ExecuteContextTraced(request, ctx.DB, cmd, args, ctx.traceRequest)
 	dst = protocol.AppendResponse(dst, resp)
 	protocol.ReleaseResponse(resp)
 	return dst, false
@@ -218,7 +238,7 @@ func handleWatch(ctx *ConnectionContext, args [][]byte) *protocol.Response {
 
 	for _, rawKey := range args {
 		key := string(rawKey)
-		_ = ctx.DB.Exists(key)
+		exists := ctx.DB.Exists(key)
 		replaced := false
 		for i := range ctx.Tx.Watched {
 			if ctx.Tx.Watched[i].DB == ctx.DB && ctx.Tx.Watched[i].Key == key {
@@ -232,6 +252,7 @@ func handleWatch(ctx *ConnectionContext, args [][]byte) *protocol.Response {
 		ctx.Tx.Watched = append(ctx.Tx.Watched, WatchedKey{
 			DB:      ctx.DB,
 			Key:     key,
+			Exists:  exists,
 			Version: ctx.DB.WatchKeyVersion(key),
 			Epoch:   ctx.DB.ModEpoch(),
 		})
@@ -333,16 +354,18 @@ func executeQueuedCommand(ctx *ConnectionContext, manager *database.DBManager, r
 		return protocol.MakeError(errors.New("ERR SELECT inside MULTI is not allowed"))
 	case "QUIT":
 		return protocol.MakeError(errors.New("ERR QUIT inside MULTI is not allowed"))
-	case "COPY":
-		return makeCopyResponse(manager, &ConnectionContext{DB: queued.DB}, queued.Args)
-	case "MOVE":
-		return makeMoveResponse(manager, &ConnectionContext{DB: queued.DB}, queued.Args)
+	case "COPY", "MOVE":
+		return makeTransferResponse(manager, queued.DB, queued.Cmd, queued.Args)
 	case "BLPOP", "BRPOP", "BRPOPLPUSH", "BLMOVE", "BLMPOP", "XREAD", "XREADGROUP":
 		return executeQueuedBlockingCommand(&ConnectionContext{DB: queued.DB}, queued)
 	case "CLIENT":
 		return makeClientResponse(ctx, queued.Args)
 	default:
-		return registry.ExecuteContext(ctx.requestContext(), queued.DB, queued.Cmd, queued.Args)
+		request := ctx.requestContext()
+		if (queued.Cmd == "EVAL" || queued.Cmd == "EVALSHA") && queued.DB.HasResidentReads() && registry.IsBuiltin(queued.Cmd) {
+			request = command.WithScriptReadIsolation(request, queued.DB)
+		}
+		return registry.ExecuteContext(request, queued.DB, queued.Cmd, queued.Args)
 	}
 }
 
@@ -354,8 +377,10 @@ func watchedKeysDirty(ctx *ConnectionContext) bool {
 		if watched.DB == nil {
 			continue
 		}
-		_ = watched.DB.Exists(watched.Key)
-		if watched.Epoch != watched.DB.ModEpoch() || watched.Version != watched.DB.KeyVersion(watched.Key) {
+		// If a durable expiry fails, rollback preserves the physical
+		// value and its version, but the deadline has still passed.
+		if watched.DB.Exists(watched.Key) != watched.Exists ||
+			watched.Epoch != watched.DB.ModEpoch() || watched.Version != watched.DB.KeyVersion(watched.Key) {
 			return true
 		}
 	}
@@ -381,87 +406,81 @@ func makeSelectResponse(manager *database.DBManager, ctx *ConnectionContext, arg
 	return protocol.MakeSimpleString("OK")
 }
 
-func makeCopyResponse(manager *database.DBManager, ctx *ConnectionContext, args [][]byte) *protocol.Response {
-	if len(args) < 2 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'copy' command"))
+type transfer struct {
+	target   *database.Database
+	from, to string
+	replace  bool
+}
+
+// Use the same option parsing for EXEC's reservations and for execution.
+// MOVE retains both endpoints through a possible compensating delete.
+func parseTransfer(manager *database.DBManager, source *database.Database, cmd string, args [][]byte) (transfer, error) {
+	var t transfer
+	if len(args) < 2 || (cmd == "MOVE" && len(args) != 2) {
+		return t, fmt.Errorf("ERR wrong number of arguments for '%s' command", strings.ToLower(cmd))
 	}
-
-	sourceKey := string(args[0])
-	destKey := string(args[1])
-	targetDB := ctx.DB
-	replace := false
-
-	for i := 2; i < len(args); i++ {
-		switch {
-		case strings.EqualFold(string(args[i]), "DB"):
-			if i+1 >= len(args) {
-				return protocol.MakeError(errors.New("ERR syntax error"))
+	selectTarget := func(arg []byte) error {
+		index, err := protocol.ParseInt(arg)
+		if err == nil && manager != nil {
+			if target, err := manager.GetDBByIndex(index); err == nil {
+				t.target = target
+				return nil
 			}
-			index, err := protocol.ParseInt(args[i+1])
-			if err != nil {
-				return protocol.MakeError(errors.New("ERR DB index is out of range"))
+		}
+		return errors.New("ERR DB index is out of range")
+	}
+	t.from = string(args[0])
+	if cmd == "MOVE" {
+		t.to = t.from
+		if err := selectTarget(args[1]); err != nil {
+			return t, err
+		}
+	} else {
+		t.to, t.target = string(args[1]), source
+		for i := 2; i < len(args); i++ {
+			switch {
+			case strings.EqualFold(string(args[i]), "DB") && i+1 < len(args):
+				i++
+				if err := selectTarget(args[i]); err != nil {
+					return t, err
+				}
+			case strings.EqualFold(string(args[i]), "REPLACE"):
+				t.replace = true
+			default:
+				return t, errors.New("ERR syntax error")
 			}
-			db, err := manager.GetDBByIndex(index)
-			if err != nil {
-				return protocol.MakeError(errors.New("ERR DB index is out of range"))
-			}
-			targetDB = db
-			i++
-		case strings.EqualFold(string(args[i]), "REPLACE"):
-			replace = true
-		default:
-			return protocol.MakeError(errors.New("ERR syntax error"))
 		}
 	}
-
-	if targetDB == ctx.DB && sourceKey == destKey {
-		return protocol.MakeError(errors.New("ERR source and destination objects are the same"))
+	if t.target == source && t.from == t.to {
+		return t, errors.New("ERR source and destination objects are the same")
 	}
+	return t, nil
+}
 
-	ok, err := ctx.DB.CopyKeyTo(targetDB, sourceKey, destKey, replace)
+func makeTransferResponse(manager *database.DBManager, source *database.Database, cmd string, args [][]byte) *protocol.Response {
+	t, err := parseTransfer(manager, source, cmd, args)
 	if err != nil {
 		return protocol.MakeError(err)
 	}
-	if ok {
-		return protocol.MakeInteger(1)
-	}
-	return protocol.MakeInteger(0)
-}
-
-func makeMoveResponse(manager *database.DBManager, ctx *ConnectionContext, args [][]byte) *protocol.Response {
-	if len(args) != 2 {
-		return protocol.MakeError(errors.New("ERR wrong number of arguments for 'move' command"))
-	}
-
-	index, err := protocol.ParseInt(args[1])
-	if err != nil {
-		return protocol.MakeError(errors.New("ERR DB index is out of range"))
-	}
-	targetDB, err := manager.GetDBByIndex(index)
-	if err != nil {
-		return protocol.MakeError(errors.New("ERR DB index is out of range"))
-	}
-	if targetDB == ctx.DB {
-		return protocol.MakeError(errors.New("ERR source and destination objects are the same"))
-	}
-
-	key := string(args[0])
-	ok, err := ctx.DB.CopyKeyTo(targetDB, key, key, false)
+	ok, err := source.CopyKeyTo(t.target, t.from, t.to, t.replace)
 	if err != nil {
 		return protocol.MakeError(err)
 	}
 	if !ok {
 		return protocol.MakeInteger(0)
 	}
-	deleted, err := ctx.DB.DeleteWithError(key)
+	if cmd == "COPY" {
+		return protocol.MakeInteger(1)
+	}
+	deleted, err := source.DeleteWithError(t.from)
 	if err != nil {
-		if _, rollbackErr := targetDB.DeleteWithError(key); rollbackErr != nil {
+		if _, rollbackErr := t.target.DeleteWithError(t.to); rollbackErr != nil {
 			return protocol.MakeError(fmt.Errorf("ERR MOVE source deletion failed: %v, destination rollback failed: %v", err, rollbackErr))
 		}
 		return protocol.MakeError(err)
 	}
 	if !deleted {
-		if _, err := targetDB.DeleteWithError(key); err != nil {
+		if _, err := t.target.DeleteWithError(t.to); err != nil {
 			return protocol.MakeError(err)
 		}
 		return protocol.MakeInteger(0)

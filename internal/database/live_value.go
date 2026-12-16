@@ -72,6 +72,14 @@ func (db *Database) getLiveValue(key string) (*datastruct.DataValue, bool) {
 	sh.lock.Lock()
 	cur := sh.data[key]
 	if cur != nil && cur.IsExpired() {
+		// A lazy expiry outside a mutation already holds operationMu
+		// exclusively. Use the same rollback and read isolation as the
+		// background cleaner, including deferring WATCH until commit.
+		if db.hasPersistence() && db.mutation == nil {
+			db.beginMutation()
+			db.captureMemoryValue(key, sh)
+			defer func() { _ = db.finishMutation(nil) }()
+		}
 		delete(sh.data, key)
 		db.updateMemoryUsage(-int64(len(key)) - cur.ApproximateSize())
 		sh.lock.Unlock()

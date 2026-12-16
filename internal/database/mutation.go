@@ -47,8 +47,8 @@ func (db *Database) beginSetOperation(key string) *sync.RWMutex {
 	return db.lockHotKey(key, true)
 }
 
-// The caller retains operationMu.RLock while waiting. The committing writer
-// needs only this stripe lock to publish, so lifecycle writers can drain safely.
+// The caller retains a lifecycle or resident read lock while waiting. The
+// pending writer needs only this stripe to publish, so both locks can drain.
 func (db *Database) lockHotKey(key string, exclusive bool) *sync.RWMutex {
 	index := getShardIndex(key)
 	lock := &db.hotLocks[index]
@@ -233,7 +233,7 @@ func (db *Database) finishMutation(operationErr error) error {
 		for _, operation := range tx.writes {
 			operations = append(operations, operation)
 		}
-		operationErr = db.writeBatchTraced(operations, tx.trace)
+		operationErr = db.commitFrozen(operations, tx.trace)
 	}
 	db.mutation = nil
 	if operationErr != nil {
@@ -263,6 +263,16 @@ func (db *Database) finishMutation(operationErr error) error {
 		db.notifyChange()
 	}
 	return nil
+}
+
+// The rollback set is complete, including any eviction, and all shard edits
+// have stopped. Keep operationMu exclusive through publication or rollback.
+// Only readResident can enter here and it skips every key in tx.before.
+func (db *Database) commitFrozen(operations []golog.WriteOp, row *writetrace.Request) error {
+	mu := db.operationMu.resident
+	mu.Unlock()
+	defer mu.Lock()
+	return db.writeBatchTraced(operations, row)
 }
 
 func (db *Database) writeBatchTraced(operations []golog.WriteOp, row *writetrace.Request) error {

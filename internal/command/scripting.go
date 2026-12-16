@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/TZJ-BYTE/Kerniva/internal/database"
@@ -27,12 +28,14 @@ const (
 )
 
 // GopherLua checks Done before every bytecode instruction. The allocation
-// budget is conservative and includes concurrent process allocations.
+// budget includes concurrent process allocations except for large payloads
+// known to have been allocated by independent readers of this manager.
 type scriptBudgetContext struct {
 	context.Context
-	cancel    context.CancelCauseFunc
-	remaining int
-	allocated uint64
+	cancel     context.CancelCauseFunc
+	remaining  int
+	allocated  uint64
+	replyBytes atomic.Uint64
 }
 
 func newScriptBudgetContext(parent context.Context) *scriptBudgetContext {
@@ -50,12 +53,17 @@ func (ctx *scriptBudgetContext) Done() <-chan struct{} {
 		} else if ctx.remaining%4096 == 0 {
 			var stats runtime.MemStats
 			runtime.ReadMemStats(&stats)
-			if stats.TotalAlloc-ctx.allocated > maxScriptAllocations {
+			if overScriptBudget(stats.TotalAlloc-ctx.allocated, ctx.replyBytes.Load()) {
 				ctx.cancel(errors.New("script allocation budget exceeded"))
 			}
 		}
 	}
 	return ctx.Context.Done()
+}
+
+func overScriptBudget(total, replies uint64) bool {
+	// Unexpected accounting must never grant additional budget.
+	return total > maxScriptAllocations && (replies > total || total-replies > maxScriptAllocations)
 }
 
 func (ctx *scriptBudgetContext) Err() error {
@@ -190,6 +198,16 @@ func cloneScriptArgs(args [][]byte) [][]byte {
 }
 
 func runLuaScriptContext(parent context.Context, db *database.Database, source string, keys [][]byte, argv [][]byte) *protocol.Response {
+	var reads *scriptReadScope
+	if parent.Value(scriptReadKey{}) == db {
+		// Drain earlier reads before starting the timer and allocation sample.
+		reads = &scriptReadScope{scope: database.EndIndependentReads(db)}
+		defer func() {
+			if reads.scope != nil {
+				database.AllowIndependentReads(db, reads.scope)
+			}
+		}()
+	}
 	ctx, cancel := context.WithTimeout(parent, scriptTimeout)
 	defer cancel()
 	L := lua.NewState(lua.Options{SkipOpenLibs: true, CallStackSize: 128, RegistrySize: 1024, RegistryMaxSize: 8192, RegistryGrowStep: 1024})
@@ -209,6 +227,9 @@ func runLuaScriptContext(parent context.Context, db *database.Database, source s
 		L.SetGlobal(name, lua.LNil)
 	}
 	budgetContext := newScriptBudgetContext(ctx)
+	if reads != nil {
+		reads.replyBytes = &budgetContext.replyBytes
+	}
 	defer budgetContext.cancel(context.Canceled)
 	L.SetContext(budgetContext)
 	stringLib := L.GetGlobal("string").(*lua.LTable)
@@ -309,7 +330,7 @@ func runLuaScriptContext(parent context.Context, db *database.Database, source s
 
 	L.SetGlobal("KEYS", makeLuaArgsTable(L, keys))
 	L.SetGlobal("ARGV", makeLuaArgsTable(L, argv))
-	L.SetGlobal("redis", buildRedisLuaAPI(L, db))
+	L.SetGlobal("redis", buildRedisLuaAPI(L, db, reads))
 
 	fn, err := L.LoadString(source)
 	if err != nil {
@@ -336,10 +357,10 @@ func makeLuaArgsTable(L *lua.LState, args [][]byte) *lua.LTable {
 	return tbl
 }
 
-func buildRedisLuaAPI(L *lua.LState, db *database.Database) *lua.LTable {
+func buildRedisLuaAPI(L *lua.LState, db *database.Database, reads *scriptReadScope) *lua.LTable {
 	tbl := L.NewTable()
-	tbl.RawSetString("call", L.NewFunction(makeRedisCall(db, false)))
-	tbl.RawSetString("pcall", L.NewFunction(makeRedisCall(db, true)))
+	tbl.RawSetString("call", L.NewFunction(makeRedisCall(db, reads, false)))
+	tbl.RawSetString("pcall", L.NewFunction(makeRedisCall(db, reads, true)))
 	tbl.RawSetString("sha1hex", L.NewFunction(func(L *lua.LState) int {
 		L.Push(lua.LString(scriptSHA1(L.CheckString(1))))
 		return 1
@@ -347,7 +368,7 @@ func buildRedisLuaAPI(L *lua.LState, db *database.Database) *lua.LTable {
 	return tbl
 }
 
-func makeRedisCall(db *database.Database, protected bool) lua.LGFunction {
+func makeRedisCall(db *database.Database, reads *scriptReadScope, protected bool) lua.LGFunction {
 	return func(L *lua.LState) int {
 		if L.GetTop() == 0 {
 			if protected {
@@ -383,7 +404,7 @@ func makeRedisCall(db *database.Database, protected bool) lua.LGFunction {
 			args = append(args, arg)
 		}
 
-		resp := DefaultRegistry.Execute(db, cmdName, args)
+		resp := reads.execute(db, cmdName, args)
 		if resp == nil {
 			if protected {
 				L.Push(lua.LFalse)

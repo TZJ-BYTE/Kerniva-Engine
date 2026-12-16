@@ -60,7 +60,7 @@ type Database struct {
 	gate        executionGate
 	scriptCache ScriptCache
 	manager     *DBManager
-	operationMu sync.RWMutex
+	operationMu operationLock
 	hotLocks    [ShardCount]sync.RWMutex
 	// Each hot lock protects its pending entries. Only durable key-local writes
 	// allocate entries, and same-key callers wait for publication or failure.

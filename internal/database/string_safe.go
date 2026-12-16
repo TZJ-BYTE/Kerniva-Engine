@@ -31,12 +31,27 @@ func stringBytesView(dv *datastruct.DataValue) ([]byte, bool, error) {
 // reserve runs under the key lock and must not reenter the database. It owns
 // the destination and never receives a reference to the stored bytes.
 func (db *Database) CopyStringTo(key []byte, reserve func(int) []byte) (bool, error) {
+	var hit bool
+	var readErr error
+	if db.readResident(bytesToString(key), func(v *datastruct.DataValue) {
+		hit, readErr = copyResidentString(v, reserve)
+	}) {
+		return hit, readErr
+	}
 	stripe := db.beginKeyRead(bytesToString(key))
 	defer db.endKeyOperation(stripe, false)
 	if db.closed {
 		return false, errDatabaseClosed
 	}
-	data, found, err := db.borrowStringBytes(key)
+	value, _ := db.getLiveValue(bytesToString(key))
+	return copyResidentString(value, reserve)
+}
+
+func copyResidentString(value *datastruct.DataValue, reserve func(int) []byte) (bool, error) {
+	if value == nil {
+		return false, nil
+	}
+	data, found, err := stringBytesView(value)
 	if found && copy(reserve(len(data)), data) != len(data) {
 		return true, io.ErrShortBuffer
 	}

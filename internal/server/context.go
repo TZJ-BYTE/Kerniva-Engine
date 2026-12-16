@@ -57,6 +57,7 @@ type QueuedCommand struct {
 type WatchedKey struct {
 	DB      *database.Database
 	Key     string
+	Exists  bool
 	Version uint64
 	Epoch   uint64
 }

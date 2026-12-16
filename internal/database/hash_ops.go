@@ -221,12 +221,11 @@ func (db *Database) editHashLocked(key string, countBeforeEviction bool, edit fu
 }
 
 func (db *Database) hGetLocked(key, field string) (string, bool, error) {
-	h, err := borrowValue[datastruct.Hash](db, key)
-	if h == nil {
-		return "", false, err
+	if db.closed {
+		return "", false, errDatabaseClosed
 	}
-	value, ok := h.Data[field]
-	return value, ok, nil
+	value, _ := db.getLiveValue(key)
+	return residentHashField(value, field)
 }
 
 func (db *Database) HMGetWithExists(key string, fields []string) ([]string, []bool, error) {
@@ -543,9 +542,32 @@ func (db *Database) HMSet(key string, fields, values []string) error {
 }
 
 func (db *Database) HGet(key, field string) (string, bool, error) {
+	var result string
+	var found bool
+	var readErr error
+	if db.readResident(key, func(v *datastruct.DataValue) {
+		result, found, readErr = residentHashField(v, field)
+	}) {
+		return result, found, readErr
+	}
 	stripe := db.beginKeyRead(key)
 	defer db.endKeyOperation(stripe, false)
 	return db.hGetLocked(key, field)
+}
+
+func residentHashField(value *datastruct.DataValue, field string) (string, bool, error) {
+	if value == nil {
+		return "", false, nil
+	}
+	h, ok := value.Value.(*datastruct.Hash)
+	if !ok {
+		return "", false, errWrongType
+	}
+	if h == nil {
+		return "", false, nil
+	}
+	v, found := h.Data[field]
+	return v, found, nil
 }
 
 func (db *Database) HExists(key, field string) (result0 bool, err error) {

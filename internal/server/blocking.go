@@ -34,6 +34,13 @@ func executeBlockingCommand(ctx *ConnectionContext, cmd string, args [][]byte, n
 	var timeout <-chan time.Time
 	var timer *time.Timer
 	var wait bool
+	var keys map[string]struct{}
+	if !executionLocked && db.HasResidentReads() {
+		keys = make(map[string]struct{})
+		if !command.AddBuiltinKeys(keys, cmd, args) {
+			keys = nil
+		}
+	}
 	defer func() {
 		if timer != nil {
 			timer.Stop()
@@ -42,6 +49,9 @@ func executeBlockingCommand(ctx *ConnectionContext, cmd string, args [][]byte, n
 	for {
 		if !executionLocked {
 			database.LockExecution(db)
+			if keys != nil {
+				database.AllowIndependentReads(db, database.ReadExclusions{db: keys})
+			}
 		}
 		if ctx.requestContext().Err() != nil {
 			if !executionLocked {

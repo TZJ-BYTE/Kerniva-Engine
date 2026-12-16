@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 
@@ -29,7 +30,16 @@ func NewCommandRegistry() *CommandRegistry {
 func (r *CommandRegistry) Register(name string, cmd Command) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.commands = maps.Clone(r.commands)
 	r.commands[strings.ToUpper(name)] = cmd
+}
+
+// Snapshot fixes the handlers for a compound operation without holding a
+// registry lock across I/O. Registration is infrequent and copies on write.
+func (r *CommandRegistry) Snapshot() *CommandRegistry {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return &CommandRegistry{commands: r.commands}
 }
 
 // Get 获取命令
@@ -43,11 +53,7 @@ func (r *CommandRegistry) Get(name string) (Command, bool) {
 func (r *CommandRegistry) Commands() map[string]Command {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	out := make(map[string]Command, len(r.commands))
-	for name, cmd := range r.commands {
-		out[name] = cmd
-	}
-	return out
+	return maps.Clone(r.commands)
 }
 
 // Execute 执行命令
@@ -97,12 +103,15 @@ func (r *CommandRegistry) Validate(name string, args [][]byte) *protocol.Respons
 	if !ok {
 		return nil
 	}
-	if len(args) < spec.minArgs ||
-		(spec.maxArgs >= 0 && len(args) > spec.maxArgs) ||
-		(spec.argStep > 0 && (len(args)-spec.minArgs)%spec.argStep != 0) {
+	if !spec.validArity(len(args)) {
 		return protocol.MakeError(fmt.Errorf("ERR wrong number of arguments for '%s' command", strings.ToLower(name)))
 	}
 	return nil
+}
+
+func (s commandSpec) validArity(n int) bool {
+	return n >= s.minArgs && (s.maxArgs < 0 || n <= s.maxArgs) &&
+		(s.argStep == 0 || (n-s.minArgs)%s.argStep == 0)
 }
 
 // DefaultRegistry 默认命令注册表
@@ -112,6 +121,7 @@ var DefaultRegistry = NewCommandRegistry()
 func InitDefaultCommands() {
 	DefaultRegistry.mu.Lock()
 	defer DefaultRegistry.mu.Unlock()
+	DefaultRegistry.commands = maps.Clone(DefaultRegistry.commands)
 	for name, spec := range commandSpecs {
 		cmd := spec.command
 		if spec.serverManaged {

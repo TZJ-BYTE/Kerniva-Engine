@@ -174,46 +174,50 @@ func commandGetKeys(args [][]byte) *protocol.Response {
 	if invalid := DefaultRegistry.Validate(name, args[1:]); invalid != nil {
 		return invalid
 	}
+	keys, valid := commandKeys(name, args[1:])
+	if !valid {
+		return protocol.MakeError(errors.New("ERR Invalid arguments specified for command"))
+	}
+	return protocol.MakeArray(keys)
+}
+
+// commandKeys is shared with execution isolation. Arity has already been
+// checked. The metadata positions include the command, args does not.
+func commandKeys(name string, args [][]byte) ([]string, bool) {
 	layout := commandSpecs[name].keys
 	if name == "LMPOP" || name == "BLMPOP" {
-		keys, _, _, err := parseListMPopArgs(name, args[layout.countIndex:], protocol.BytesToStringCopy)
-		if err != nil {
-			return protocol.MakeError(errors.New("ERR Invalid arguments specified for command"))
-		}
-		return protocol.MakeArray(keys)
+		keys, _, _, err := parseListMPopArgs(name, args[layout.countIndex-1:], protocol.BytesToStringCopy)
+		return keys, err == nil
 	}
 	if countIndex := layout.countIndex; countIndex > 0 {
-		countArg := protocol.BytesToString(args[countIndex])
+		countArg := protocol.BytesToString(args[countIndex-1])
 		count, err := strconv.Atoi(countArg)
-		if err != nil || count < 0 || count > len(args)-countIndex-1 ||
+		if err != nil || count < 0 || count > len(args)-countIndex ||
 			(!layout.allowZeroAndPlus && (count == 0 || strings.HasPrefix(countArg, "+"))) {
-			return protocol.MakeError(errors.New("ERR Invalid arguments specified for command"))
+			return nil, false
 		}
 		keys := make([]string, 0, count+1)
 		if layout.storeDestination {
-			keys = append(keys, string(args[1]))
+			keys = append(keys, string(args[0]))
 		}
-		for _, key := range args[countIndex+1 : countIndex+1+count] {
+		for _, key := range args[countIndex : countIndex+count] {
 			keys = append(keys, string(key))
 		}
-		return protocol.MakeArray(keys)
+		return keys, true
 	}
 	if layout.streams {
-		request, err := ParseBlockingStreamRead(args[1:], layout.groupedStream)
-		if err != nil {
-			return protocol.MakeError(errors.New("ERR Invalid arguments specified for command"))
-		}
-		return protocol.MakeArray(request.Keys)
+		request, err := ParseBlockingStreamRead(args, layout.groupedStream)
+		return request.Keys, err == nil
 	}
 	first, last, step := layout.first, layout.last, layout.step
 	if last < 0 {
-		last = len(args) + last
+		last = len(args) + 1 + last
 	}
 	keys := []string{}
 	if first > 0 && step > 0 {
-		for i := first; i <= last && i < len(args); i += step {
-			keys = append(keys, string(args[i]))
+		for i := first; i <= last && i <= len(args); i += step {
+			keys = append(keys, string(args[i-1]))
 		}
 	}
-	return protocol.MakeArray(keys)
+	return keys, true
 }

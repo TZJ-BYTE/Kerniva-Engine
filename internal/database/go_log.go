@@ -2,6 +2,7 @@ package database
 
 import (
 	"fmt"
+	"sync"
 	"sync/atomic"
 
 	"github.com/TZJ-BYTE/Kerniva/internal/datastruct"
@@ -22,6 +23,7 @@ func (db *Database) openGoLog(restore func(key, value []byte) error) error {
 		return fmt.Errorf("open Go log: %w", err)
 	}
 	db.goLog = log
+	db.operationMu.resident = new(sync.RWMutex)
 	db.writeBatch = log.WriteBatch
 	return nil
 }
