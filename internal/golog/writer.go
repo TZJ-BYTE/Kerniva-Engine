@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/TZJ-BYTE/Kerniva/internal/gologstate"
 	"github.com/TZJ-BYTE/Kerniva/internal/rustengine"
 	"github.com/TZJ-BYTE/Kerniva/internal/writetrace"
 )
@@ -498,8 +499,13 @@ func (w *Writer) sealAgedSegments() {
 }
 
 // Stats counts successful commit sync calls during this Writer's lifetime.
-// Sealed segment counts are sampled separately from ongoing maintenance.
+// Count only segments sealed at the time of the active-file sample.
+// Concurrent maintenance can still remove files before the directory scan.
 func (w *Writer) Stats() Stats {
+	return w.statsWithReadDir(os.ReadDir)
+}
+
+func (w *Writer) statsWithReadDir(readDir func(string) ([]os.DirEntry, error)) Stats {
 	w.mu.Lock()
 	stats := Stats{
 		LastSequence: w.lastSequence, ActiveBytes: w.activeEnd, SyncCount: w.syncCount,
@@ -508,11 +514,21 @@ func (w *Writer) Stats() Stats {
 	if w.fault != nil {
 		stats.Fault = w.fault.Error()
 	}
+	// The age timer can rotate a segment without advancing lastSequence.
+	// Its bytes are already included in ActiveBytes in this sample.
+	sealedThrough := w.lastSequence
+	if w.firstSequence != 0 {
+		sealedThrough = w.firstSequence - 1
+	}
 	w.mu.Unlock()
 
-	entries, _ := os.ReadDir(w.directory)
+	if sealedThrough == 0 {
+		return stats
+	}
+	entries, _ := readDir(w.directory)
 	for _, entry := range entries {
-		if entry.IsDir() || len(entry.Name()) != 49 || !strings.HasPrefix(entry.Name(), "log-") || !strings.HasSuffix(entry.Name(), ".seg") {
+		_, last, valid := gologstate.SegmentRange(entry.Name())
+		if !valid || last > sealedThrough || !entry.Type().IsRegular() {
 			continue
 		}
 		if info, err := entry.Info(); err == nil {

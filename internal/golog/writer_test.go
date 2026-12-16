@@ -109,6 +109,108 @@ func TestWriterExcludesSecondOwnerAndSealsBySize(t *testing.T) {
 	}
 }
 
+func TestStatsSealBetweenActiveAndDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		active     []string
+		laterSeals int
+	}{
+		{"seal without a new write", []string{"eight", "nine"}, 0},
+		{"empty active header", nil, 1},
+		{"multiple rotations", []string{"eight"}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			// Earlier segments were reclaimed after a snapshot.
+			old := testSegment(t, 5, "five", "six", "seven")
+			active := testSegment(t, 8, tc.active...)
+			if err := os.WriteFile(filepath.Join(dir, "log-00000000000000000005-00000000000000000007.seg"), old, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, activeName), active, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			last := uint64(7 + len(tc.active))
+			recovered := func(string, func([]byte, []byte) error) (rustengine.GoLogRecovery, error) {
+				return rustengine.GoLogRecovery{LastSequence: last, ActiveEnd: uint64(len(active))}, nil
+			}
+			w, err := openWithRecovery(dir, Options{Sync: true, MaxAge: time.Hour}, nil, recovered)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = w.Close() })
+			if err := os.Mkdir(filepath.Join(dir, "log-00000000000000000001-00000000000000000004.seg"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			before := Stats{LastSequence: last, ActiveBytes: uint64(len(active)), SealedSegments: 1, SealedBytes: uint64(len(old))}
+			if got := w.Stats(); got != before {
+				t.Fatalf("recovered: got %+v, want %+v", got, before)
+			}
+			// Rotate after sampling the active bytes, just before listing.
+			// A timer can do this even when the sequence number never changes.
+			got := w.statsWithReadDir(func(path string) ([]os.DirEntry, error) {
+				if err := w.Seal(); err != nil {
+					t.Fatal(err)
+				}
+				for i := 0; i < tc.laterSeals; i++ {
+					if err := w.Put([]byte("k"), []byte("later")); err != nil {
+						t.Fatal(err)
+					}
+					if err := w.Seal(); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return os.ReadDir(path)
+			})
+			if got != before {
+				t.Fatalf("overlapping seal: got %+v, want %+v", got, before)
+			}
+			after := before
+			if len(tc.active) > 0 {
+				after.SealedSegments++
+				after.SealedBytes += after.ActiveBytes
+			}
+			after.ActiveBytes = uint64(len(logMagic))
+			for i := 0; i < tc.laterSeals; i++ {
+				after.LastSequence++
+				after.SyncCount++
+				after.SealedSegments++
+				after.SealedBytes += uint64(len(testSegment(t, after.LastSequence, "later")))
+			}
+			if next := w.Stats(); next != after {
+				t.Fatalf("after seal: got %+v, want %+v", next, after)
+			}
+		})
+	}
+}
+
+func TestStatsWithoutSealedPrefix(t *testing.T) {
+	w := openTestWriter(t, t.TempDir(), Options{Sync: true})
+	noScan := func(string) ([]os.DirEntry, error) {
+		t.Fatal("unexpected directory scan before first seal")
+		return nil, nil
+	}
+	if got := w.statsWithReadDir(noScan); got != (Stats{ActiveBytes: uint64(len(logMagic))}) {
+		t.Fatalf("empty writer: %+v", got)
+	}
+	if err := w.Put([]byte("k"), []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	want := Stats{LastSequence: 1, ActiveBytes: uint64(len(testSegment(t, 1, "first"))), SyncCount: 1}
+	if got := w.statsWithReadDir(noScan); got != want {
+		t.Fatalf("first active file: got %+v, want %+v", got, want)
+	}
+	if err := w.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	want.SealedSegments = 1
+	want.SealedBytes = want.ActiveBytes
+	want.ActiveBytes = uint64(len(logMagic))
+	if got := w.Stats(); got != want {
+		t.Fatalf("first sealed file: got %+v, want %+v", got, want)
+	}
+}
+
 func countActiveSyncs(w *Writer) *commitFile {
 	w.mu.Lock()
 	defer w.mu.Unlock()

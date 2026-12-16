@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/TZJ-BYTE/Kerniva/internal/gologstate"
 	"golang.org/x/sys/unix"
 )
 
@@ -134,15 +135,11 @@ func snapshotName(sequence uint64) string {
 }
 
 func segmentRange(name string) (uint64, uint64, error) {
-	value := strings.TrimSuffix(strings.TrimPrefix(name, "log-"), ".seg")
-	first, last, ok := strings.Cut(value, "-")
-	a, aErr := strconv.ParseUint(first, 10, 64)
-	b, bErr := strconv.ParseUint(last, 10, 64)
-	if !ok || aErr != nil || bErr != nil || a == 0 || a > b ||
-		name != fmt.Sprintf("log-%020d-%020d.seg", a, b) {
+	first, last, ok := gologstate.SegmentRange(name)
+	if !ok {
 		return 0, 0, fmt.Errorf("invalid sealed log name %q", name)
 	}
-	return a, b, nil
+	return first, last, nil
 }
 
 func readCutoff(directory string) (uint64, error) {
