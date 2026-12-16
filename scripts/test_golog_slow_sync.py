@@ -19,7 +19,7 @@ class SlowSyncTest(unittest.TestCase):
         self.samples, self.traces = [], []
         for port, role, verb in ((1, "write", "SET"), (2, "near", "GET"), (3, "same", "GET")):
             self.samples.append(dict(role=role, port=port, ordinal=1, command=verb, seq=7, delay=100,
-                                     plan_ns=0, send_ns=10, reply_ns=20, pause_start_ns=100,
+                                     plan_ns=0, send_ns=10, send_end_ns=15, reply_ns=20, pause_start_ns=100,
                                      pause_end_ns=100_000_100, synced_ns=100_000_200))
             self.traces.append(dict(local_port=port, conn_ordinal=1, command=verb, response_ok=True,
                                     parsed_ns=1 if role == "write" else 101, dispatch_ns=port*100-98,
@@ -44,6 +44,19 @@ class SlowSyncTest(unittest.TestCase):
                               response_end_ns=100_000_102)
         self.verify()
         self.assertEqual((self.samples[1]["completed"], self.samples[1]["before_sync"]), (0, 1))
+
+    def test_client_and_server_intervals_use_their_own_clocks(self):
+        # The sender can be resumed after another thread has read the reply.
+        self.samples[1].update(plan_ns=0, send_ns=25_000_000, reply_ns=27_000_000, send_end_ns=28_000_000)
+        self.verify()
+        groups = list(probe.summarize("candidate", 0, "std", "set", self.samples))
+        near = next(r for r in groups if r["role"] == "near")
+        self.assertEqual((near["slip_p99"], near["latency_p99"], near["scheduled_p99"]), (25, 2, 27))
+        self.assertEqual(near["client_send_p99"], 3)
+        self.assertEqual(near["parsed_to_end_p99"], (402 - 101) / probe.MS)
+        self.samples[1]["send_end_ns"] = 24_999_999
+        with self.assertRaisesRegex(RuntimeError, "unordered client send"):
+            self.verify()
 
     def test_reject_missing_or_duplicate_trace(self):
         with self.assertRaisesRegex(RuntimeError, "drops"):
@@ -102,13 +115,16 @@ class SlowSyncTest(unittest.TestCase):
         self.assertEqual(probe.protection("flushall", "far"), "protected")
         self.assertEqual(probe.percentile(list(range(100, 0, -1))), 99)
         sample = dict(variant="candidate", rep=0, net="std", ms=1000, case="mset", role="near", count=100,
-                      protection="independent", completed=99, sent=99, during_p99=2, latency_p99=2, scheduled_p99=3)
+                      protection="independent", completed=99, sent=99, during_p99=2, latency_p99=2, scheduled_p99=3,
+                      slip_p99=1, client_send_p99=0.5, parsed_to_end_p99=0.2)
         groups = [sample, dict(sample, role="far"), dict(sample, role="hash")]
         probe.check([*groups, dict(sample, variant="baseline", latency_p99=990)], 10)
         for field, value in (("completed", 98), ("sent", 98), ("count", 99), ("during_p99", 20),
                              ("latency_p99", 10), ("scheduled_p99", 10)):
-            with self.assertRaisesRegex(RuntimeError, "failure"):
+            with self.assertRaisesRegex(RuntimeError, "failure") as failure:
                 probe.check([*groups, dict(sample, rep=1, **{field: value})], 10)
+            [diagnostic] = json.loads(str(failure.exception).split(": ", 1)[1])
+            self.assertEqual((diagnostic["rep"], diagnostic[field], diagnostic["parsed_to_end_p99"]), (1, value, 0.2))
         with self.assertRaisesRegex(RuntimeError, "requires"):
             probe.check([dict(sample, role="far", case="flushdb")], 10)
 

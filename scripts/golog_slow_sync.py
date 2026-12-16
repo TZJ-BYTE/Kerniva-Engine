@@ -97,7 +97,9 @@ def build(source, out, *, fail_sync=False):
     overlay = out / 'overlay.json'
     overlay.write_text(json.dumps({'Replace': replacements}, indent=2), 'utf8')
     binary = out / ('probe.exe' if os.name == 'nt' else 'probe')
-    subprocess.run(['go', 'build', '-mod=readonly', '-trimpath', '-p', '3',
+    # An archived baseline can live inside a newer checkout. The outer Git
+    # revision would label both binaries identically despite distinct inputs.
+    subprocess.run(['go', 'build', '-buildvcs=false', '-mod=readonly', '-trimpath', '-p', '3',
                     '-overlay=' + str(overlay), '-o', binary, './cmd/server'], check=True, cwd=source)
     checks = {Path(k).name: digest(Path(k))
               for k in [*replacements.values(), binary]}
@@ -204,8 +206,9 @@ class Client:
         sent = clock()
         self.ordinal += 1
         self.sock.sendall(buf)
+        end = clock()
         return dict(role=role, port=self.port, ordinal=self.ordinal, command=cmd[0],
-                    plan_ns=at, send_ns=sent)
+                    plan_ns=at, send_ns=sent, send_end_ns=end)
 
     def replies(self, n, cmd, expected):
         values = []
@@ -478,6 +481,9 @@ def join(folder, records, case):
         parsed, ready = e["parsed_ns"], e["response_ready_ns"]
         a, b, c = r["pause_start_ns"], r["pause_end_ns"], r["synced_ns"]
         require(r["plan_ns"] <= r["send_ns"] <= r["reply_ns"], "unordered client time")
+        # The separate receive thread can see a reply before the sender is
+        # rescheduled after sendall. Do not order these two completion times.
+        require(r["send_ns"] <= r["send_end_ns"], "unordered client send time")
         sent = e["response_end_ns"]
         require(parsed <= e["dispatch_ns"] <= e["execution_locked_ns"] <= ready
                 <= e["response_start_ns"] <= sent, "unordered trace")
@@ -498,6 +504,7 @@ def join(folder, records, case):
         if r["protection"] == "protected" or r["role"] == "parallel":
             require(ready >= c, "protected response before sync")
         r.update(latency=(r["reply_ns"] - r["send_ns"]) / MS,
+                 client_send=(r["send_end_ns"] - r["send_ns"]) / MS, parsed_to_end=(sent - parsed) / MS,
                  scheduled=(r["reply_ns"] - r["plan_ns"]) / MS, slip=(r["send_ns"] - r["plan_ns"]) / MS,
                  dispatch=(e["dispatch_ns"] - parsed) / MS, manager=(e["execution_locked_ns"] - e["dispatch_ns"]) / MS,
                  service=(ready - e["execution_locked_ns"]) / MS, hold=(b-a) / MS, sync_gap=(c-b) / MS,
@@ -603,7 +610,8 @@ def summarize(variant, rep, net, case, records):
                    before_sync=sum(r["before_sync"] for r in rows),
                    during_p99=percentile([r["latency"] for r in during]) if during else None,
                    **{name+"_p99": percentile([r[name] for r in rows]) for name in
-                      ("latency", "scheduled", "dispatch", "manager", "service", "slip", "hold", "sync_gap")},
+                      ("latency", "scheduled", "dispatch", "manager", "service", "slip", "hold", "sync_gap",
+                       "client_send", "parsed_to_end")},
                    worst=max(r["latency"] for r in rows))
 
 
@@ -612,11 +620,15 @@ def check(summary, limit):
               and r["protection"] == "independent"]
     require({r["role"] for r in groups} == {"near", "hash", "far"},
             "the gate requires a one-second pause with same-shard GET/HGET and cross-DB GET")
-    failed = [(r["rep"], r["net"], r["case"], r["role"]) for r in groups
+    fields = ("rep", "net", "case", "role", "count", "completed", "sent", "latency_p99", "scheduled_p99",
+              "during_p99", "slip_p99", "client_send_p99", "parsed_to_end_p99")
+    failed = [{key: r[key] for key in fields if key in r} for r in groups
               if r["count"] != 100 or r["during_p99"] is None or r["during_p99"] >= limit
               or r["latency_p99"] >= limit or r["scheduled_p99"] >= limit
               or min(r["completed"], r["sent"]) < 99]
-    require(not failed, f"latency or pause coverage failure: {failed}")
+    if failed:
+        raise RuntimeError(f"latency or pause coverage failure (P99 < {limit} ms, >=99 in pause): "
+                           + json.dumps(failed, allow_nan=False))
 
 
 def main():
